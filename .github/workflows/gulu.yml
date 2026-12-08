@@ -88,8 +88,8 @@ jobs:
       - name: 清空已拉取的仓库（保留 Git 记录和 release 目录）
         if: ${{ github.event_name == 'push' || github.event.inputs.clears == 'true' }}
         run: |
-          echo "正在清空 coreapp 目录下的文件（保留 .git、release 和 .github）..."
-          find coreapp -mindepth 1 \( -path 'coreapp/.git' -o -path 'coreapp/.github' -o -path 'coreapp/release' \) -prune -o -exec rm -rf {} +
+          echo "正在清空 coreapp 目录下的文件（保留 .git、release、.github 和 ffmpeg 原生库）..."
+          find coreapp -mindepth 1 \( -path 'coreapp/.git' -o -path 'coreapp/.github' -o -path 'coreapp/release' -o -path 'coreapp/core/src/full/jniLibs' \) -prune -o -exec rm -rf {} +
           echo "清空完成！列出 coreapp 目录剩余文件夹和文件："
           ls -a coreapp
 
@@ -252,6 +252,15 @@ jobs:
           rm -rf app/.cxx app/build coreapp/app/.cxx coreapp/app/build coreapp/build
           echo "✅ 缓存已彻底清空，CMake 路径已重置"
 
+      - name: 补齐 FFmpeg 原生库（仅 full 变体）
+        if: env.GULU_FLAVOR == 'full'
+        run: |
+          LIBS=core/src/full/jniLibs/armeabi-v7a
+          if [ ! -f $LIBS/libavcodec.so ]; then
+            curl -sSfL https://github.com/lystv/run/raw/main/zip/kgulu-ffmepg.zip -o /tmp/ff.zip
+            unzip -oq /tmp/ff.zip -d core/src/full
+          fi
+          ls $LIBS
       - name: Grant Execute Permission for Gradlew
         run: chmod +x gradlew
 
