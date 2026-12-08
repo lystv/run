@@ -110,34 +110,69 @@ jobs:
 
           echo "正在从以下地址下载压缩包: $TARGET_URL"
           
-          MAX_RETRIES=2
+          # 下载策略：最多 5 轮。每秒采样一次已下大小；连续 10 秒里每一秒都没达到 20KB/s（即 10 秒内一次都没上来），
+          # 就掐掉本次重下；只要中间有一秒达到 20KB/s，这 10 秒就重新计数。
+          MAX_RETRIES=5
           RETRY_COUNT=0
           SUCCESS=false
+          MIN_SPEED_BYTES=20480   # 20KB/s，按每秒增量算，不是全程平均
+          SLOW_SECONDS=10
 
           while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do
             RETRY_COUNT=$((RETRY_COUNT + 1))
-            echo "--- 第 $RETRY_COUNT 次下载尝试 ---"
-            
-            if curl -L --speed-time 60 --speed-limit 1 -o source.zip "$TARGET_URL"; then
-              if [ -s "source.zip" ]; then
-                echo "下载成功，且文件数据正常！"
-                SUCCESS=true
-                break
+            echo "--- 第 $RETRY_COUNT 次下载尝试（共 $MAX_RETRIES 次）---"
+            rm -f source.zip
+
+            curl -L --connect-timeout 15 -o source.zip "$TARGET_URL" &
+            CURL_PID=$!
+            SLOW_STREAK=0
+            LAST_SIZE=0
+            ABORTED=false
+
+            while kill -0 $CURL_PID 2>/dev/null; do
+              sleep 1
+              SIZE_NOW=$(stat -c %s source.zip 2>/dev/null || echo 0)
+              DELTA=$((SIZE_NOW - LAST_SIZE))
+              LAST_SIZE=$SIZE_NOW
+              if [ $DELTA -lt $MIN_SPEED_BYTES ]; then
+                SLOW_STREAK=$((SLOW_STREAK + 1))
               else
-                echo "警告: 下载完成但文件大小为 0，视为无效数据。"
+                SLOW_STREAK=0
               fi
+              if [ $SLOW_STREAK -ge $SLOW_SECONDS ]; then
+                echo "🐢 连续 ${SLOW_SECONDS} 秒里一秒都没到 20KB/s，掐掉本次下载。"
+                kill $CURL_PID 2>/dev/null
+                ABORTED=true
+                break
+              fi
+            done
+
+            wait $CURL_PID 2>/dev/null
+            CURL_EXIT=$?
+
+            if [ "$ABORTED" = "true" ]; then
+              echo "警告: 本次下载因网速过慢被中断。"
+            elif [ $CURL_EXIT -ne 0 ]; then
+              echo "警告: 下载中断（连接失败或传输错误，curl 退出码 $CURL_EXIT）。"
+            elif [ ! -s "source.zip" ]; then
+              echo "警告: 下载完成但文件大小为 0，视为无效数据。"
+            elif ! unzip -qq -t source.zip >/dev/null 2>&1; then
+              echo "警告: 压缩包内容损坏，视为无效数据。"
             else
-              echo "警告: 下载中断（可能因 1 分钟内无数据传输超时或网络连接失败）。"
+              echo "下载成功，且文件数据正常！"
+              SUCCESS=true
+              break
             fi
 
+            rm -f source.zip
             if [ $RETRY_COUNT -lt $MAX_RETRIES ]; then
-              echo "下载未获取到有效数据，将在 5 秒后进行第 2 次（最后一次）重试..."
+              echo "将在 5 秒后进行第 $((RETRY_COUNT + 1)) 次重试..."
               sleep 5
             fi
           done
 
           if [ "$SUCCESS" = "false" ]; then
-            echo "❌ 错误: 经过两次尝试，均在 1 分钟内没有获得有效下载数据或超时，脚本终止。"
+            echo "❌ 错误: 经过 $MAX_RETRIES 次尝试仍未拿到有效压缩包，脚本终止。"
             exit 1
           fi
 
