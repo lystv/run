@@ -1,4 +1,6 @@
 name: K咕噜 APP构建
+run-name: "${{ github.workflow }} · ${{ github.event_name == 'workflow_dispatch' && '手动触发' || github.event_name == 'push' && '提交触发' || github.event_name }}"
+
 # 要发精简版(默认)，就在仓库 Variables 里加一条 `GULU_FLAVOR = lite` 要发切片版，就在仓库 Variables 里加一条 `GULU_FLAVOR = full`
 on:
   push:
@@ -141,14 +143,16 @@ jobs:
               fi
               if [ $SLOW_STREAK -ge $SLOW_SECONDS ]; then
                 echo "🐢 连续 ${SLOW_SECONDS} 秒里一秒都没到 20KB/s，掐掉本次下载。"
-                kill $CURL_PID 2>/dev/null
+                kill $CURL_PID 2>/dev/null || true
                 ABORTED=true
                 break
               fi
             done
 
-            wait $CURL_PID 2>/dev/null
-            CURL_EXIT=$?
+            # 这一步是关键：curl 被掐掉时状态码是 143，直接 wait 会让 `bash -e` 立刻退出整个 job，
+            # 后面判断失败、等 5 秒、再来一次全都走不到。用 || 接住状态码，不让它中断脚本。
+            CURL_EXIT=0
+            wait $CURL_PID 2>/dev/null || CURL_EXIT=$?
 
             if [ "$ABORTED" = "true" ]; then
               echo "警告: 本次下载因网速过慢被中断。"
@@ -166,8 +170,9 @@ jobs:
 
             rm -f source.zip
             if [ $RETRY_COUNT -lt $MAX_RETRIES ]; then
-              echo "将在 5 秒后进行第 $((RETRY_COUNT + 1)) 次重试..."
+              echo "本次下载失败，暂停 5 秒后重试：第 $((RETRY_COUNT + 1)) 次（共 $MAX_RETRIES 次）"
               sleep 5
+              echo "继续第 $((RETRY_COUNT + 1)) 次下载尝试"
             fi
           done
 
