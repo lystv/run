@@ -354,6 +354,11 @@ jobs:
       # ==========================================================
       - name: 📦 准备编译产物与版本命名
         id: package_prep
+        env:
+          GULU_KEYSTORE: ${{ github.workspace }}/release.jks
+          GULU_KEYSTORE_PASSWORD: ${{ secrets.GULU_KEYSTORE_PASSWORD }}
+          GULU_KEY_ALIAS: ${{ secrets.GULU_KEY_ALIAS }}
+          GULU_KEY_PASSWORD: ${{ secrets.GULU_KEYSTORE_PASSWORD }}
         run: |
           set -e
           VERSION_NAME=$(grep 'versionName =' app/build.gradle.kts | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
@@ -399,7 +404,35 @@ jobs:
             exit 1
           fi
 
-          cp "$SRC_APK" "${APK_FILENAME}"
+          # 4 字节（及 .so 的 4K 页）对齐后再签名。
+          # 安卓 6 的安装器要求包里的 resources.arsc / 未压缩的 .so 是内存页对齐的，
+          # 没对齐它就直接报「解析软件包时出现问题」；新系统不看这一条，所以手机能装、老平板不能。
+          BT_DIR=$(ls -d "${ANDROID_SDK_ROOT}"/build-tools/* 2>/dev/null | sort -V | tail -1)
+          ZIPALIGN="${BT_DIR}/zipalign"
+          APKSIGNER="${BT_DIR}/apksigner"
+          if [ -n "${GULU_KEYSTORE:-}" ] && [ -f "${GULU_KEYSTORE}" ] && [ -x "$ZIPALIGN" ]; then
+            echo "对齐并重签：$SRC_APK"
+            "$ZIPALIGN" -f -p 4 "$SRC_APK" "${APK_FILENAME}.tmp"
+            "$APKSIGNER" sign \
+              --ks "$GULU_KEYSTORE" \
+              --ks-pass "pass:${GULU_KEYSTORE_PASSWORD}" \
+              --ks-key-alias "${GULU_KEY_ALIAS}" \
+              --key-pass "pass:${GULU_KEY_PASSWORD}" \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              "${APK_FILENAME}.tmp"
+            mv "${APK_FILENAME}.tmp" "${APK_FILENAME}"
+            if "$ZIPALIGN" -c -p -v 4 "${APK_FILENAME}" > /dev/null 2>&1; then
+              echo "✅ 对齐校验通过"
+            else
+              echo "❌ 对齐校验失败，这个包在老机器上装不上"
+              exit 1
+            fi
+          else
+            echo "⚠️ 没有可用的签名/对齐工具，按原样输出（老机器可能装不上）"
+            cp "$SRC_APK" "${APK_FILENAME}"
+          fi
 
           echo "正在打包纯净源码..."
           cd coreapp
