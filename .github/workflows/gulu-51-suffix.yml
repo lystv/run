@@ -1,0 +1,626 @@
+name: K咕噜 APP构建
+run-name: "${{ github.workflow }} · ${{ github.event_name == 'workflow_dispatch' && '手动触发' || github.event_name == 'push' && '提交触发' || github.event_name }}"
+# 要发精简版(默认)，就在仓库 Variables 里加一条 `GULU_FLAVOR = lite` 要发切片版，就在仓库 Variables 里加一条 `GULU_FLAVOR = full`
+on:
+  push:
+    branches: [ "**" ]
+    paths:
+      - 'push/gulu.txt'
+  workflow_dispatch:
+    inputs:
+      secret_password:
+        description: '🔐 安全口令（手动运行必须输入正确密码）'
+        required: true
+        default: ''
+        type: string
+      download_zip:
+        description: '是否拉取并解压远程源码压缩包？'
+        required: true
+        default: true
+        type: boolean
+      clears:
+        description: '是否清空拉取仓库'
+        required: true
+        default: true
+        type: boolean
+      zip_url:
+        description: '远程 ZIP 压缩包的直链地址（留空则自动读取后台机密/变量）'
+        required: false
+        default: ''
+        type: string
+      gulu_51:
+        description: '强制按 5.1 低版本构建（文件名加 -5.1）。留空则按源码自动识别：minSdk≤21 或 targetSdk≤29 视为 5.1'
+        required: false
+        default: false
+        type: boolean
+      signing:
+        description: 'Signing mode: auto / signed / debug'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - signed
+          - debug
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+# =============================================================
+# 全局变量配置区：优先读取 Secrets，若无则读取 Variables
+# =============================================================
+env:
+  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+  DEFAULT_REPO: "${{ secrets.DEFAULT_REPO }}"
+  DEFAULT_ZIP_URL: "${{ secrets.GULU_ZIP_URL }}"
+  RELEASE_BASE_URL: "${{ secrets.RELEASE_BASE_URL }}"
+  # 唯一一处变体开关：lite（默认，不带切片）/ full（带切片）。
+  # 编译步骤和挑包步骤都直接读它，改这里一处就全跟着变。
+  GULU_FLAVOR: ${{ vars.GULU_FLAVOR || 'lite' }}
+jobs:
+  build:
+    name: Build and Upload via API
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      # ==========================================================
+      # 🛡️ 安全校验：仅在手动触发时检查密码口令
+      # ==========================================================
+      - name: Verify Workflow Password
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          INPUT_PWD: "${{ github.event.inputs.secret_password }}"
+          REAL_PWD: "${{ secrets.WORKFLOW_RUN_PASSWORD }}"
+        run: |
+          if [ "$INPUT_PWD" != "$REAL_PWD" ]; then
+            echo "❌ 错误: 运行口令不正确！安全机制触发，工作流已终止。"
+            exit 1
+          else
+            echo "✅ 口令验证通过，开始执行编译流程..."
+          fi
+      - name: Checkout Code to CoreApp
+        uses: actions/checkout@v4
+        with:
+          repository: '${{ env.DEFAULT_REPO }}'
+          token: ${{ secrets.MY_GITHUB_TOKEN }}
+          path: coreapp
+      - name: 清空已拉取的仓库（保留 Git 记录和 release 目录）
+        if: ${{ github.event_name == 'push' || github.event.inputs.clears == 'true' }}
+        run: |
+          echo "正在清空 coreapp 目录下的文件（保留 .git、release、.github 和 ffmpeg 原生库）..."
+          find coreapp -mindepth 1 \( -path 'coreapp/.git' -o -path 'coreapp/.github' -o -path 'coreapp/release' -o -path 'coreapp/core/src/full/jniLibs' \) -prune -o -exec rm -rf {} +
+          echo "清空完成！列出 coreapp 目录剩余文件夹和文件："
+          ls -a coreapp
+          if [ ! -d "coreapp/.git" ] || [ ! -f "coreapp/.git/HEAD" ]; then
+            echo "❌ 错误: 清空后 .git 目录或 .git/HEAD 缺失！安全机制触发，脚本终止。"
+            exit 1
+          else
+            echo "✅ 安全检查通过: .git 目录完好无损。"
+          fi
+      - name: 下载远程源码并git到项目仓库
+        id: fetchsource
+        if: ${{ github.event_name == 'push' || github.event.inputs.download_zip == 'true' }}
+        run: |
+          TARGET_URL="${{ github.event.inputs.zip_url }}"
+          if [ -z "$TARGET_URL" ]; then
+            TARGET_URL="${{ env.DEFAULT_ZIP_URL }}"
+          fi
+          echo "正在从以下地址下载压缩包: $TARGET_URL"
+          
+          # 下载策略：最多 5 轮。每秒采样一次已下大小；连续 10 秒里每一秒都没达到 20KB/s（即 10 秒内一次都没上来），
+          # 就掐掉本次重下；只要中间有一秒达到 20KB/s，这 10 秒就重新计数。
+          MAX_RETRIES=5
+          RETRY_COUNT=0
+          SUCCESS=false
+          MIN_SPEED_BYTES=20480   # 20KB/s，按每秒增量算，不是全程平均
+          SLOW_SECONDS=10
+          while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do
+            RETRY_COUNT=$((RETRY_COUNT + 1))
+            echo "--- 第 $RETRY_COUNT 次下载尝试（共 $MAX_RETRIES 次）---"
+            rm -f source.zip
+            curl -L --connect-timeout 15 -o source.zip "$TARGET_URL" &
+            CURL_PID=$!
+            SLOW_STREAK=0
+            LAST_SIZE=0
+            ABORTED=false
+            while kill -0 $CURL_PID 2>/dev/null; do
+              sleep 1
+              SIZE_NOW=$(stat -c %s source.zip 2>/dev/null || echo 0)
+              DELTA=$((SIZE_NOW - LAST_SIZE))
+              LAST_SIZE=$SIZE_NOW
+              if [ $DELTA -lt $MIN_SPEED_BYTES ]; then
+                SLOW_STREAK=$((SLOW_STREAK + 1))
+              else
+                SLOW_STREAK=0
+              fi
+              if [ $SLOW_STREAK -ge $SLOW_SECONDS ]; then
+                echo "🐢 连续 ${SLOW_SECONDS} 秒里一秒都没到 20KB/s，掐掉本次下载。"
+                kill $CURL_PID 2>/dev/null || true
+                ABORTED=true
+                break
+              fi
+            done
+            # 这一步是关键：curl 被掐掉时状态码是 143，直接 wait 会让 `bash -e` 立刻退出整个 job，
+            # 后面判断失败、等 5 秒、再来一次全都走不到。用 || 接住状态码，不让它中断脚本。
+            CURL_EXIT=0
+            wait $CURL_PID 2>/dev/null || CURL_EXIT=$?
+            if [ "$ABORTED" = "true" ]; then
+              echo "警告: 本次下载因网速过慢被中断。"
+            elif [ $CURL_EXIT -ne 0 ]; then
+              echo "警告: 下载中断（连接失败或传输错误，curl 退出码 $CURL_EXIT）。"
+            elif [ ! -s "source.zip" ]; then
+              echo "警告: 下载完成但文件大小为 0，视为无效数据。"
+            elif ! unzip -qq -t source.zip >/dev/null 2>&1; then
+              echo "警告: 压缩包内容损坏，视为无效数据。"
+            else
+              echo "下载成功，且文件数据正常！"
+              SUCCESS=true
+              break
+            fi
+            rm -f source.zip
+            if [ $RETRY_COUNT -lt $MAX_RETRIES ]; then
+              echo "本次下载失败，暂停 5 秒后重试：第 $((RETRY_COUNT + 1)) 次（共 $MAX_RETRIES 次）"
+              sleep 5
+              echo "继续第 $((RETRY_COUNT + 1)) 次下载尝试"
+            fi
+          done
+          if [ "$SUCCESS" = "false" ]; then
+            echo "❌ 错误: 经过 $MAX_RETRIES 次尝试仍未拿到有效压缩包，脚本终止。"
+            exit 1
+          fi
+          echo "正在解压压缩包..."
+          rm -rf temp
+          unzip -q source.zip -d temp
+          rm -f source.zip
+          
+          echo "🔍 正在通过 gradlew 智能识别压缩包内的项目源码根目录..."
+          zippath=""
+          gradlew_file=$(find temp -maxdepth 4 -name "gradlew" | head -n 1)
+          if [ -n "$gradlew_file" ]; then
+            zippath="$(dirname "$gradlew_file")/"
+          elif [ -f "temp/update.json" ]; then
+            zippath="temp/"
+          else
+            shopt -s nullglob
+            sub_dirs=(temp/*/)
+            shopt -u nullglob
+            if [ ${#sub_dirs[@]} -eq 1 ] && [ -d "${sub_dirs[0]}" ]; then
+              zippath="${sub_dirs[0]}"
+            else
+              zippath="temp/"
+            fi
+          fi
+          echo "✅ 智能识别完成，定位到的源码目录为: ${zippath}"
+           
+          if [ -n "$zippath" ] && [ -d "$zippath" ]; then
+            if [ ! -f "coreapp/.git/HEAD" ]; then
+              echo "coreapp 的 .git 不完整，重新 clone 仓库..."
+              rm -rf coreapp
+              git clone --depth 1 --branch "${GITHUB_REF_NAME:-main}" \
+                "https://x-access-token:${{ secrets.MY_GITHUB_TOKEN }}@github.com/${{ env.DEFAULT_REPO }}.git" coreapp
+            fi
+            echo "正在将内容复制到 coreapp 目录（严格排除 .github 和 .git）..."
+            shopt -s dotglob
+            rsync -av --exclude='.github' --exclude='.git' "$zippath" ./coreapp/
+            rm -rf temp
+            shopt -u dotglob
+          else
+            echo "❌ 错误: 未能在压缩包中找到包含 gradlew 的有效源码目录！"
+            exit 1
+          fi
+
+          # ----------------------------------------------------------
+          # 判定是否为「5.1 低版本」：
+          #   1) 手动触发时勾了 gulu_51 → 直接算 5.1；
+          #   2) 否则看源码：minSdk ≤ 21 或 targetSdk ≤ 29（5.1 分支就是 21/29，
+          #      主线是 23/36），命中任一就算 5.1；
+          #   3) 都读不到时再看压缩包内目录名带不带 -51。
+          # 结果交给后面的命名步骤，给文件名加 -5.1。
+          # ----------------------------------------------------------
+          IS_51="false"
+          if [ "${{ github.event.inputs.gulu_51 }}" = "true" ]; then
+            IS_51="true"
+            echo "手动指定：按 5.1 低版本处理。"
+          else
+            MIN_SDK=$(grep -hoE 'minSdk[^0-9]*([0-9]+)' coreapp/app/build.gradle.kts 2>/dev/null | grep -oE '[0-9]+' | head -1 || true)
+            TARGET_SDK=$(grep -hoE 'targetSdk[^0-9]*([0-9]+)' coreapp/app/build.gradle.kts 2>/dev/null | grep -oE '[0-9]+' | head -1 || true)
+            case "${MIN_SDK:-}" in ''|*[!0-9]*) MIN_SDK="" ;; esac
+            case "${TARGET_SDK:-}" in ''|*[!0-9]*) TARGET_SDK="" ;; esac
+            if [ -n "$MIN_SDK" ] && [ "$MIN_SDK" -le 21 ]; then
+              IS_51="true"
+            elif [ -n "$TARGET_SDK" ] && [ "$TARGET_SDK" -le 29 ]; then
+              IS_51="true"
+            elif echo "$zippath" | grep -qE '51($|/|-)'; then
+              IS_51="true"
+            fi
+            echo "自动识别：minSdk=${MIN_SDK:-未知} targetSdk=${TARGET_SDK:-未知} 目录=${zippath} → 5.1=${IS_51}"
+          fi
+          echo "is_51=$IS_51" >> "$GITHUB_OUTPUT"
+
+          cd coreapp
+          git config --local user.name "github-actions[bot]"
+          git config --local user.email "github-actions[bot]@users.noreply.github.io"
+          
+          git remote set-url origin "https://x-access-token:${{ secrets.MY_GITHUB_TOKEN }}@github.com/${{ env.DEFAULT_REPO }}.git"
+          git add .
+          if git diff --staged --quiet; then
+            echo "没有发现文件变动。"
+          else
+            git commit -m "Auto-update source code from remote zip (force overwrite)"
+            git push || true
+          fi
+ 
+      - name: Init CoreApp Directory & Clean Release
+        run: |
+          echo "清理源码库 release..."
+          rm -rf coreapp/release
+          
+          if [ -d ".github" ]; then
+              cp -rf .github .github_backup
+          fi
+          rsync -av --delete --exclude='coreapp' --exclude='.github_backup' --exclude='*.zip' --exclude='*.apk' coreapp/ ./
+          if [ -d ".github_backup" ]; then
+              rm -rf .github
+              mv .github_backup .github
+          fi
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+      - name: Accept Android SDK Licenses
+        run: yes | "${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        
+      - name: 安装 安卓 SDK & NDK
+        run: |
+          echo "正在清理残缺的预装 NDK 并重新安装指定版本..."
+          rm -rf "${ANDROID_SDK_ROOT}/ndk/27.0.12077973"
+          yes | "${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" \
+            "platform-tools" \
+            "platforms;android-34" \
+            "build-tools;34.0.0" \
+            "ndk;27.0.12077973"
+          NDK_PATH="${ANDROID_SDK_ROOT}/ndk/27.0.12077973"
+          if [ -d "$NDK_PATH" ] && [ ! -f "$NDK_PATH/source.properties" ]; then
+            echo "检测到 NDK 缺少 source.properties，正在自动生成..."
+            echo "Pkg.Revision = 27.0.12077973" > "$NDK_PATH/source.properties"
+          fi
+          
+          echo "SDK 组件预安装与修复步骤执行完毕。"
+      - name: 修复文件时间戳并彻底清理 CMake 缓存
+        run: |
+          find . -type f -not -path './.git/*' -not -path './release/*' -exec touch {} +
+          rm -rf app/.cxx app/build coreapp/app/.cxx coreapp/app/build coreapp/build
+          echo "✅ 缓存已彻底清空，CMake 路径已重置"
+      - name: 补齐 FFmpeg 原生库（仅 full 变体）
+        if: env.GULU_FLAVOR == 'full'
+        run: |
+          LIBS=core/src/full/jniLibs/armeabi-v7a
+          if [ ! -f $LIBS/libavcodec.so ]; then
+            curl -sSfL https://github.com/lystv/run/raw/main/zip/kgulu-ffmepg.zip -o /tmp/ff.zip
+            unzip -oq /tmp/ff.zip -d core/src/full
+          fi
+          ls $LIBS
+      - name: Grant Execute Permission for Gradlew
+        run: chmod +x gradlew
+      - name: Resolve Signing Mode
+        id: mode
+        run: |
+          INPUT="${{ github.event.inputs.signing }}"
+          MODE="${INPUT:-auto}"
+          echo "mode=$MODE" >> $GITHUB_OUTPUT
+          echo "Selected signing mode: $MODE"
+      - name: Decode Release Keystore
+        if: ${{ steps.mode.outputs.mode != 'debug' }}
+        env:
+          GULU_KEYSTORE_BASE64: ${{ secrets.GULU_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "${GULU_KEYSTORE_BASE64:-}" ]; then
+            echo "$GULU_KEYSTORE_BASE64" | base64 -d -i > "${{ github.workspace }}/release.jks"
+          else
+            echo "GULU_KEYSTORE_BASE64 is not set, skipping keystore decode."
+          fi
+      - name: 构建打包 APK
+        env:
+          GULU_KEYSTORE: ${{ github.workspace }}/release.jks
+          GULU_KEYSTORE_PASSWORD: ${{ secrets.GULU_KEYSTORE_PASSWORD }}
+          GULU_KEY_ALIAS: ${{ secrets.GULU_KEY_ALIAS }}
+          GULU_KEY_PASSWORD: ${{ secrets.GULU_KEYSTORE_PASSWORD }}
+        run: |
+          set -eu
+          MODE="${{ steps.mode.outputs.mode }}"
+          # 变体直接读文件顶部的 GULU_FLAVOR（默认 lite），这里不再重复写默认值。
+          case "$MODE" in
+            signed)
+              ./gradlew ":app:assemble${GULU_FLAVOR^}Release" --stacktrace
+              ;;
+            debug)
+              ./gradlew ":app:assemble${GULU_FLAVOR^}Debug" --stacktrace
+              ;;
+            auto)
+              if [ -n "${GULU_KEYSTORE_PASSWORD:-}" ] && [ -f "${{ github.workspace }}/release.jks" ]; then
+                ./gradlew ":app:assemble${GULU_FLAVOR^}Release" --stacktrace
+              else
+                ./gradlew ":app:assemble${GULU_FLAVOR^}Debug" --stacktrace
+              fi
+              ;;
+          esac
+      # ==========================================================
+      # 📦 流程一：产物归档、版本解析与打包准备
+      # ==========================================================
+      - name: 📦 准备编译产物与版本命名
+        id: package_prep
+        env:
+          GULU_KEYSTORE: ${{ github.workspace }}/release.jks
+          GULU_KEYSTORE_PASSWORD: ${{ secrets.GULU_KEYSTORE_PASSWORD }}
+          GULU_KEY_ALIAS: ${{ secrets.GULU_KEY_ALIAS }}
+          GULU_KEY_PASSWORD: ${{ secrets.GULU_KEYSTORE_PASSWORD }}
+        run: |
+          set -e
+          VERSION_NAME=$(grep 'versionName =' app/build.gradle.kts | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
+          VERSION_CODE=$(grep 'versionCode =' app/build.gradle.kts | head -1 | sed -E 's/.*[[:space:]]([0-9]+).*/\1/')
+          CLEAN_VERSION_NAME=$(echo "$VERSION_NAME" | tr -d '.')
+          VERSION="${CLEAN_VERSION_NAME}-${VERSION_CODE}"
+          VERSIONS="v${VERSION_NAME}/${VERSION_CODE}"
+          TAG_NAME="gulu-${CLEAN_VERSION_NAME}"
+
+          # ----------------------------------------------------------
+          # 5.1 低版本：文件名统一加 -5.1（在扩展名之前）。
+          # 优先用上一步识别的结果；没走下载步骤时在这里再判一次
+          # （minSdk ≤ 21 或 targetSdk ≤ 29 就是 5.1 那套）。
+          # ----------------------------------------------------------
+          IS_51="${{ steps.fetchsource.outputs.is_51 }}"
+          if [ "$IS_51" != "true" ]; then
+            MIN_SDK=$(grep -hoE 'minSdk[^0-9]*([0-9]+)' app/build.gradle.kts 2>/dev/null | grep -oE '[0-9]+' | head -1 || true)
+            TARGET_SDK=$(grep -hoE 'targetSdk[^0-9]*([0-9]+)' app/build.gradle.kts 2>/dev/null | grep -oE '[0-9]+' | head -1 || true)
+            case "${MIN_SDK:-}" in ''|*[!0-9]*) MIN_SDK="" ;; esac
+            case "${TARGET_SDK:-}" in ''|*[!0-9]*) TARGET_SDK="" ;; esac
+            if { [ -n "$MIN_SDK" ] && [ "$MIN_SDK" -le 21 ]; } || { [ -n "$TARGET_SDK" ] && [ "$TARGET_SDK" -le 29 ]; }; then
+              IS_51="true"
+            fi
+          fi
+          if [ "$IS_51" = "true" ]; then
+            SUFFIX="-5.1"
+            echo "📦 识别为 5.1 低版本：APK / 源码包 / 混合包文件名都加 -5.1"
+          else
+            SUFFIX=""
+            echo "📦 普通版本：文件名不加后缀"
+          fi
+
+          APK_FILENAME="gulu-${VERSION}${SUFFIX}.apk"
+          SOURCE_FILENAME="gulu-source-${VERSION}${SUFFIX}.zip"
+          SOURCE_APK="gulu-${VERSION}${SUFFIX}.zip"
+          echo "version_name=$VERSION_NAME" >> $GITHUB_OUTPUT
+          echo "version_code=$VERSION_CODE" >> $GITHUB_OUTPUT
+          echo "clean_version_name=$CLEAN_VERSION_NAME" >> $GITHUB_OUTPUT
+          echo "versions=$VERSIONS" >> $GITHUB_OUTPUT
+          echo "tag_name=$TAG_NAME" >> $GITHUB_OUTPUT
+          echo "is_51=$IS_51" >> $GITHUB_OUTPUT
+          echo "suffix=$SUFFIX" >> $GITHUB_OUTPUT
+          echo "apk_filename=$APK_FILENAME" >> $GITHUB_OUTPUT
+          echo "source_filename=$SOURCE_FILENAME" >> $GITHUB_OUTPUT
+          echo "source_apk=$SOURCE_APK" >> $GITHUB_OUTPUT
+          echo "apk=$APK_FILENAME" >> $GITHUB_OUTPUT
+          # 有 full/lite 变体后，APK 产物在 apk/<flavor>/<buildType>/ 下面。
+          # 直接用顶部的 GULU_FLAVOR，与构建步骤同一个值，不用再声明一次。
+          if [ -f "app/build/outputs/apk/${GULU_FLAVOR}/release/app-${GULU_FLAVOR}-release.apk" ]; then
+            SRC_APK="app/build/outputs/apk/${GULU_FLAVOR}/release/app-${GULU_FLAVOR}-release.apk"
+          elif [ -f "app/build/outputs/apk/${GULU_FLAVOR}/debug/app-${GULU_FLAVOR}-debug.apk" ]; then
+            SRC_APK="app/build/outputs/apk/${GULU_FLAVOR}/debug/app-${GULU_FLAVOR}-debug.apk"
+          elif [ -f "app/build/outputs/apk/release/app-release.apk" ]; then
+            SRC_APK="app/build/outputs/apk/release/app-release.apk"
+          elif [ -f "app/build/outputs/apk/debug/app-debug.apk" ]; then
+            SRC_APK="app/build/outputs/apk/debug/app-debug.apk"
+          else
+            # 不要在这里随便 find 一个包顶上：那会把另一个变体的 APK 当成这个变体发出去。
+            echo "❌ 没找到 ${GULU_FLAVOR} 变体的 APK，当前 apk 目录下实际有："
+            find app/build/outputs/apk/ -name "*.apk" -exec ls -lh {} \;
+            echo "❌ 检查构建步骤打的是不是 assemble${GULU_FLAVOR^}Release / assemble${GULU_FLAVOR^}Debug"
+            exit 1
+          fi
+          if [ -z "$SRC_APK" ] || [ ! -f "$SRC_APK" ]; then
+            echo "错误: 没有找到任何编译好的 APK 文件！"
+            exit 1
+          fi
+          # 4 字节（及 .so 的 4K 页）对齐后再签名。
+          # 安卓 6 的安装器要求包里的 resources.arsc / 未压缩的 .so 是内存页对齐的，
+          # 没对齐它就直接报「解析软件包时出现问题」；新系统不看这一条，所以手机能装、老平板不能。
+          BT_DIR=$(ls -d "${ANDROID_SDK_ROOT}"/build-tools/* 2>/dev/null | sort -V | tail -1)
+          ZIPALIGN="${BT_DIR}/zipalign"
+          APKSIGNER="${BT_DIR}/apksigner"
+          if [ -n "${GULU_KEYSTORE:-}" ] && [ -f "${GULU_KEYSTORE}" ] && [ -x "$ZIPALIGN" ]; then
+            echo "对齐并重签：$SRC_APK"
+            "$ZIPALIGN" -f -p 4 "$SRC_APK" "${APK_FILENAME}.tmp"
+            "$APKSIGNER" sign \
+              --ks "$GULU_KEYSTORE" \
+              --ks-pass "pass:${GULU_KEYSTORE_PASSWORD}" \
+              --ks-key-alias "${GULU_KEY_ALIAS}" \
+              --key-pass "pass:${GULU_KEY_PASSWORD}" \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              "${APK_FILENAME}.tmp"
+            mv "${APK_FILENAME}.tmp" "${APK_FILENAME}"
+            if "$ZIPALIGN" -c -p -v 4 "${APK_FILENAME}" > /dev/null 2>&1; then
+              echo "✅ 对齐校验通过"
+            else
+              echo "❌ 对齐校验失败，这个包在老机器上装不上"
+              exit 1
+            fi
+          else
+            echo "⚠️ 没有可用的签名/对齐工具，按原样输出（老机器可能装不上）"
+            cp "$SRC_APK" "${APK_FILENAME}"
+          fi
+          echo "正在打包纯净源码..."
+          cd coreapp
+          zip -rq "../${SOURCE_FILENAME}" . -x ".git/*" ".github/*" "gulu.md" "*.zip" "*.apk"
+          cd ..
+          
+          echo "正在组合打包源码和 apk..."
+          zip -rq "${SOURCE_APK}" "${APK_FILENAME}" "${SOURCE_FILENAME}"
+          rm -rf coreapp
+          echo "✅ 产物打包准备完成！"
+      # ==========================================================
+      # 📢 流程二：Telegram 通知推送
+      # ==========================================================
+      - name: 📢 推送通知至 Telegram
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: |
+          if [ -z "${TG_BOT_TOKEN:-}" ] || [ -z "${TG_CHAT_ID:-}" ]; then
+            echo "⚠️ 未配置 Telegram 密钥，跳过推送。"
+            exit 0
+          fi
+          VERSIONS="${{ steps.package_prep.outputs.versions }}"
+          SOURCE_APK="${{ steps.package_prep.outputs.source_apk }}"
+          
+          MSG_CONTENT="无更新内容"
+          if [ -f "update.json" ]; then
+            MSG_CONTENT=$(jq -r '.msg // "无更新内容"' update.json)
+          fi
+          # 5.1 低版本在推送标题上也标一下，方便在聊天里区分两个包。
+          VERSION_TAG=""
+          if [ "${{ steps.package_prep.outputs.is_51 }}" = "true" ]; then
+            VERSION_TAG=" · 5.1 低版本"
+          fi
+          FINAL_CAPTION="📌 版本更新: ${VERSIONS}${VERSION_TAG} $MSG_CONTENT" 
+          if [ -f "$SOURCE_APK" ]; then
+            echo "正在发送文件到 Telegram: $SOURCE_APK"
+            RESPONSE=$(curl -s -w "%{http_code}" --max-time 45 --connect-timeout 10 -X POST "https://api.telegram.org/bot$TG_BOT_TOKEN/sendDocument" \
+              -F chat_id="$TG_CHAT_ID" \
+              -F document=@"$SOURCE_APK" \
+              -F caption="$FINAL_CAPTION" || echo "000")
+            
+            HTTP_STATUS="${RESPONSE: -3}"
+            if [ "$HTTP_STATUS" -eq 200 ]; then
+               echo "✅ Telegram 推送成功！"
+            else
+               echo "⚠️ Telegram 推送失败或超时，HTTP 状态码: $HTTP_STATUS，已自动忽略..."
+            fi
+          fi
+      # ==========================================================
+      # 🚀 流程三：独立发布 GitHub Releases 与附件挂载至目标仓库
+      # ==========================================================
+      - name: 🚀 发布 GitHub Release 与附件挂载至目标仓库
+        env:
+          GH_TOKEN: ${{ secrets.MY_GITHUB_TOKEN }}
+          REPO: "${{ env.DEFAULT_REPO }}"
+        run: |
+          set -e
+          TAG_NAME="${{ steps.package_prep.outputs.tag_name }}"
+          VERSIONS="${{ steps.package_prep.outputs.versions }}"
+          APK_FILENAME="${{ steps.package_prep.outputs.apk_filename }}"
+          SOURCE_FILENAME="${{ steps.package_prep.outputs.source_filename }}"
+          # 5.1 与主线版本号可能撞同一个 tag，用独立 tag 避免互相覆盖附件。
+          if [ "${{ steps.package_prep.outputs.is_51 }}" = "true" ]; then
+            TAG_NAME="${TAG_NAME}-5.1"
+            VERSIONS="${VERSIONS} · 5.1"
+          fi
+          echo "正在向目标仓库 ($REPO) 发布 GitHub Release (Tag: $TAG_NAME)..."
+          NOTES="📌 **KGulu 自动构建发布**\n* **应用版本**: \`$VERSIONS\`"
+          
+          if gh release view "$TAG_NAME" --repo "$REPO" &>/dev/null; then
+            gh release upload "$TAG_NAME" "${APK_FILENAME}" "${SOURCE_FILENAME}" --repo "$REPO" --clobber
+            gh release edit "$TAG_NAME" --repo "$REPO" --title "KGulu 发布 $VERSIONS" --notes "$NOTES"
+          else
+            gh release create "$TAG_NAME" "${APK_FILENAME}" "${SOURCE_FILENAME}" \
+              --repo "$REPO" \
+              --title "KGulu 发布 $VERSIONS" \
+              --notes "$NOTES"
+          fi
+          echo "✅ 目标仓库 GitHub Release 发布及附件上传成功！"
+      # ==========================================================
+      # 📝 流程四：仅生成并 API 直传 update.json 至目标仓库
+      # ==========================================================
+      - name: 📝 仅生成并上传 update.json 至目标仓库 release 目录
+        env:
+          GH_TOKEN: ${{ secrets.MY_GITHUB_TOKEN }}
+          REPO: "${{ env.DEFAULT_REPO }}"
+          RELEASE_BASE_URL: "${{ env.RELEASE_BASE_URL }}"
+        run: |
+          set -e
+          APK_FILENAME="${{ steps.package_prep.outputs.apk_filename }}"
+          VERSION_NAME="${{ steps.package_prep.outputs.version_name }}"
+          VERSION_CODE="${{ steps.package_prep.outputs.version_code }}"
+          TAG_NAME="${{ steps.package_prep.outputs.tag_name }}"
+          SOURCE_FILENAME="${{ steps.package_prep.outputs.source_filename }}"
+          # 5.1 的 release tag 带了后缀，这里的 URL 要跟着用同一个 tag。
+          if [ "${{ steps.package_prep.outputs.is_51 }}" = "true" ]; then
+            TAG_NAME="${TAG_NAME}-5.1"
+          fi
+          APK_URL="${RELEASE_BASE_URL%/}/${TAG_NAME}/${APK_FILENAME}"
+          ZIP_URL="${RELEASE_BASE_URL%/}/${TAG_NAME}/${SOURCE_FILENAME}"
+          # 1. 动态生成/更新 update.json
+          if [ -f "update.json" ]; then
+            TEMP_JSON=$(jq \
+              --arg url "${APK_URL}" \
+              --arg zip "${ZIP_URL}" \
+              --arg ver "${VERSION_NAME}/${VERSION_CODE}" \
+              '.url = $url | .zip = $zip | .version = $ver | .code = 200' update.json)
+            echo "$TEMP_JSON" > update.json
+          else
+            jq -n \
+              --arg url "${APK_URL}" \
+              --arg zip "${ZIP_URL}" \
+              --arg ver "${VERSION_NAME}/${VERSION_CODE}" \
+              '{code: 200, url: $url, version: $ver, zip: $zip, msg: "没有关系更新日志 更新内容自动生成"}' > update.json
+          fi
+          echo "✅ update.json 生成成功！"
+          # 2. 原生 curl 上传函数封装
+          upload_via_curl() {
+            local local_path="$1"
+            local remote_path="$2"
+            
+            if [ ! -f "$local_path" ]; then
+              echo "❌ 本地文件不存在: $local_path"
+              return 1
+            fi
+            echo "正在通过 API 上传到目标仓库: $remote_path"
+            local api_url="https://api.github.com/repos/${REPO}/contents/${remote_path}"
+            
+            local sha=""
+            local sha_resp
+            sha_resp=$(curl -s -L -X GET "$api_url" \
+              -H "Authorization: token ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "User-Agent: Actions-Uploader")
+            
+            if grep -q '"sha":' <<< "$sha_resp"; then
+              sha=$(echo "$sha_resp" | grep -o '"sha": *"[^"]*"' | head -1 | cut -d'"' -f4)
+            fi
+            local b64_content
+            b64_content=$(base64 -w 0 "$local_path")
+            local payload
+            if [ -n "$sha" ]; then
+              payload=$(jq -n \
+                --arg msg "API Upload: $remote_path" \
+                --arg content "$b64_content" \
+                --arg sha "$sha" \
+                '{message: $msg, content: $content, sha: $sha}')
+            else
+              payload=$(jq -n \
+                --arg msg "API Upload: $remote_path" \
+                --arg content "$b64_content" \
+                '{message: $msg, content: $content}')
+            fi
+            local http_code
+            http_code=$(curl -s -o /dev/null -w "%{http_code}" -X PUT "$api_url" \
+              -H "Authorization: token ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "User-Agent: Actions-Uploader" \
+              -H "Content-Type: application/json" \
+              -d "$payload")
+            if [ "$http_code" -eq 200 ] || [ "$http_code" -eq 201 ]; then
+              echo "✅ 成功上传: $remote_path (HTTP $http_code)"
+            else
+              echo "⚠️ API 上传遇到问题: $remote_path -> HTTP $http_code"
+            fi
+          }
+          # 3. 仅通过 API 上传 update.json 到目标仓库的 release/update.json
+          upload_via_curl "update.json" "release/update.json"
+          echo "✅ update.json 已成功通过 API 上传至目标仓库的 release 目录！"
+#（注：内容由AI生成）
