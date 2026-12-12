@@ -6,7 +6,7 @@ on:
   push:
     branches: [ "**" ]
     paths:
-      - 'push/gulu.txt'
+      - 'push/gulu修改一下 马上回来.txt'
   workflow_dispatch:
     inputs:
       secret_password:
