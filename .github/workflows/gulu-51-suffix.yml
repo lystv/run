@@ -211,30 +211,22 @@ jobs:
           fi
 
           # ----------------------------------------------------------
-          # 判定是否为「5.1 低版本」：
-          #   1) 手动触发时勾了 gulu_51 → 直接算 5.1；
-          #   2) 否则看源码：minSdk ≤ 21 或 targetSdk ≤ 29（5.1 分支就是 21/29，
-          #      主线是 23/36），命中任一就算 5.1；
-          #   3) 都读不到时再看压缩包内目录名带不带 -51。
-          # 结果交给后面的命名步骤，给文件名加 -5.1。
+          # 判定是否为「5.1 低版本」：只看源码 app/build.gradle.kts 的首行标记。
+          #   5.1 分支首行写的是：// gulu-version-tag: 5.1
+          #   主线首行写的是：    // gulu-version-tag: main
+          # 读到 5.1 就给文件名加 -5.1；没有这一行的老包按普通版本处理。
+          # 手动触发时勾了 gulu_51 则强制按 5.1 处理。
           # ----------------------------------------------------------
           IS_51="false"
           if [ "${{ github.event.inputs.gulu_51 }}" = "true" ]; then
             IS_51="true"
             echo "手动指定：按 5.1 低版本处理。"
           else
-            MIN_SDK=$(grep -hoE 'minSdk[^0-9]*([0-9]+)' coreapp/app/build.gradle.kts 2>/dev/null | grep -oE '[0-9]+' | head -1 || true)
-            TARGET_SDK=$(grep -hoE 'targetSdk[^0-9]*([0-9]+)' coreapp/app/build.gradle.kts 2>/dev/null | grep -oE '[0-9]+' | head -1 || true)
-            case "${MIN_SDK:-}" in ''|*[!0-9]*) MIN_SDK="" ;; esac
-            case "${TARGET_SDK:-}" in ''|*[!0-9]*) TARGET_SDK="" ;; esac
-            if [ -n "$MIN_SDK" ] && [ "$MIN_SDK" -le 21 ]; then
-              IS_51="true"
-            elif [ -n "$TARGET_SDK" ] && [ "$TARGET_SDK" -le 29 ]; then
-              IS_51="true"
-            elif echo "$zippath" | grep -qE '51($|/|-)'; then
-              IS_51="true"
-            fi
-            echo "自动识别：minSdk=${MIN_SDK:-未知} targetSdk=${TARGET_SDK:-未知} 目录=${zippath} → 5.1=${IS_51}"
+            TAG_LINE=$(head -1 coreapp/app/build.gradle.kts 2>/dev/null || true)
+            case "$TAG_LINE" in
+              *gulu-version-tag*5.1*) IS_51="true" ;;
+            esac
+            echo "首行标记：${TAG_LINE:-（读不到）} → 5.1=${IS_51}"
           fi
           echo "is_51=$IS_51" >> "$GITHUB_OUTPUT"
 
@@ -369,18 +361,14 @@ jobs:
 
           # ----------------------------------------------------------
           # 5.1 低版本：文件名统一加 -5.1（在扩展名之前）。
-          # 优先用上一步识别的结果；没走下载步骤时在这里再判一次
-          # （minSdk ≤ 21 或 targetSdk ≤ 29 就是 5.1 那套）。
+          # 优先用上一步识别的结果；没走下载步骤时在这里再看一次首行标记。
           # ----------------------------------------------------------
           IS_51="${{ steps.fetchsource.outputs.is_51 }}"
           if [ "$IS_51" != "true" ]; then
-            MIN_SDK=$(grep -hoE 'minSdk[^0-9]*([0-9]+)' app/build.gradle.kts 2>/dev/null | grep -oE '[0-9]+' | head -1 || true)
-            TARGET_SDK=$(grep -hoE 'targetSdk[^0-9]*([0-9]+)' app/build.gradle.kts 2>/dev/null | grep -oE '[0-9]+' | head -1 || true)
-            case "${MIN_SDK:-}" in ''|*[!0-9]*) MIN_SDK="" ;; esac
-            case "${TARGET_SDK:-}" in ''|*[!0-9]*) TARGET_SDK="" ;; esac
-            if { [ -n "$MIN_SDK" ] && [ "$MIN_SDK" -le 21 ]; } || { [ -n "$TARGET_SDK" ] && [ "$TARGET_SDK" -le 29 ]; }; then
-              IS_51="true"
-            fi
+            TAG_LINE=$(head -1 app/build.gradle.kts 2>/dev/null || true)
+            case "$TAG_LINE" in
+              *gulu-version-tag*5.1*) IS_51="true" ;;
+            esac
           fi
           if [ "$IS_51" = "true" ]; then
             SUFFIX="-5.1"
