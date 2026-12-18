@@ -1,0 +1,12 @@
+<b>🚀 发现FM新版本 (电视版): 5.9.5</b>
+
+* 更新 DLNA 通訊元件。
+* 更新 Dolby Vision 播放元件。
+* 播放設定的頁籤可在窄畫面自動換行。
+
+---------------------
+📍 原直链: <a href="https://github.com/FongMi/Release/releases/download/5.9.5/leanback-armeabi_v7a.apk">32</a>   <a href="https://github.com/FongMi/Release/releases/download/5.9.5/leanback-arm64_v8a.apk">64</a>
+
+⚡ 代理链: <a href="https://ghfast.top/https://github.com/FongMi/Release/releases/download/5.9.5/leanback-armeabi_v7a.apk">32</a>   <a href="https://ghfast.top/https://github.com/FongMi/Release/releases/download/5.9.5/leanback-arm64_v8a.apk">64</a>
+
+<a href="https://github.com/FongMi/Release/releases/tag/5.9.5">更新时间(+8区): 2026-12-18 12:39:49</a>
