@@ -370,12 +370,18 @@ jobs:
               *gulu-version-tag*5.1*) IS_51="true" ;;
             esac
           fi
-          if [ "$IS_51" = "true" ]; then
-            SUFFIX="-5.1"
-            echo "📦 识别为 5.1 低版本：APK / 源码包 / 混合包文件名都加 -5.1"
+          # 文件名后缀：只取源码首行注释 // gulu-version-tag: xxx 里的分支名
+          #   main 或没有这一行 → 不加后缀；其它任意名字 → 加 -<那个名字>
+          TAG_LINE_NAME=$(head -1 app/build.gradle.kts 2>/dev/null || true)
+          BRANCH_TAG=$(printf '%s' "$TAG_LINE_NAME" | sed -n 's:.*gulu-version-tag:[[:space:]]*\([^[:space:]]*\).*:\1:p')
+          case "$BRANCH_TAG" in
+            ""|main|Main|MAIN) SUFFIX=""; BRANCH_NAME="" ;;
+            *) SUFFIX="-$BRANCH_TAG"; BRANCH_NAME="$BRANCH_TAG" ;;
+          esac
+          if [ -n "$SUFFIX" ]; then
+            echo "📦 文件名后缀：$SUFFIX（APK / 源码包 / 混合包 三个文件名）"
           else
-            SUFFIX=""
-            echo "📦 普通版本：文件名不加后缀"
+            echo "📦 主线包：文件名不加后缀"
           fi
 
           APK_FILENAME="gulu-${VERSION}${SUFFIX}.apk"
@@ -388,6 +394,7 @@ jobs:
           echo "tag_name=$TAG_NAME" >> $GITHUB_OUTPUT
           echo "is_51=$IS_51" >> $GITHUB_OUTPUT
           echo "suffix=$SUFFIX" >> $GITHUB_OUTPUT
+          echo "branch_suffix=$BRANCH_NAME" >> $GITHUB_OUTPUT
           echo "apk_filename=$APK_FILENAME" >> $GITHUB_OUTPUT
           echo "source_filename=$SOURCE_FILENAME" >> $GITHUB_OUTPUT
           echo "source_apk=$SOURCE_APK" >> $GITHUB_OUTPUT
@@ -470,12 +477,14 @@ jobs:
           if [ -f "update.json" ]; then
             MSG_CONTENT=$(jq -r '.msg // "无更新内容"' update.json)
           fi
-          # 5.1 低版本在推送标题上也标一下，方便在聊天里区分两个包。
-          VERSION_TAG=""
-          if [ "${{ steps.package_prep.outputs.is_51 }}" = "true" ]; then
-            VERSION_TAG=" · 5.1 低版本"
+          # 推送标题：主线是「📌 版本更新」，其它分支把分支名放前面，如「📌 5.1版本更新」「📌 pad版本更新」。
+          BRANCH_LABEL="${{ steps.package_prep.outputs.branch_suffix }}"
+          if [ -n "$BRANCH_LABEL" ]; then
+            TITLE_PREFIX="📌 ${BRANCH_LABEL}版本更新"
+          else
+            TITLE_PREFIX="📌 版本更新"
           fi
-          FINAL_CAPTION="📌 版本更新: ${VERSIONS}${VERSION_TAG} $MSG_CONTENT" 
+          FINAL_CAPTION="${TITLE_PREFIX}: ${VERSIONS} $MSG_CONTENT" 
           if [ -f "$SOURCE_APK" ]; then
             echo "正在发送文件到 Telegram: $SOURCE_APK"
             RESPONSE=$(curl -s -w "%{http_code}" --max-time 45 --connect-timeout 10 -X POST "https://api.telegram.org/bot$TG_BOT_TOKEN/sendDocument" \
@@ -610,5 +619,4 @@ jobs:
           }
           # 3. 仅通过 API 上传 update.json 到目标仓库的 release/update.json
           upload_via_curl "update.json" "release/update.json"
-          echo "✅ update.json 已成功通过 API 上传至目标仓库的 release 目录！"
-#（注：内容由AI生成）
+          echo "✅ update.json 已成功通过 API 上传至目标仓库的 release 目录！
