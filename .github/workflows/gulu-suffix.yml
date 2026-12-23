@@ -325,18 +325,29 @@ jobs:
           set -eu
           MODE="${{ steps.mode.outputs.mode }}"
           # 变体直接读文件顶部的 GULU_FLAVOR（默认 lite），这里不再重复写默认值。
+          # 老系统版（安卓 4.4 起，包名 cn.gulu.com.legacy）跟着一起打：
+          # 只有带 legacy44 模块的分支才有这一步，其它分支目录不存在，任务名留空、命令不变。
+          LEGACY_TASK=""
+          if [ -d legacy44 ]; then
+            if [ "$MODE" = "debug" ]; then
+              LEGACY_TASK=":legacy44:assembleDebug"
+            else
+              LEGACY_TASK=":legacy44:assembleRelease"
+            fi
+            echo "📦 本次同时构建老系统版：$LEGACY_TASK"
+          fi
           case "$MODE" in
             signed)
-              ./gradlew ":app:assemble${GULU_FLAVOR^}Release" --stacktrace
+              ./gradlew ":app:assemble${GULU_FLAVOR^}Release" $LEGACY_TASK --stacktrace
               ;;
             debug)
-              ./gradlew ":app:assemble${GULU_FLAVOR^}Debug" --stacktrace
+              ./gradlew ":app:assemble${GULU_FLAVOR^}Debug" $LEGACY_TASK --stacktrace
               ;;
             auto)
               if [ -n "${GULU_KEYSTORE_PASSWORD:-}" ] && [ -f "${{ github.workspace }}/release.jks" ]; then
-                ./gradlew ":app:assemble${GULU_FLAVOR^}Release" --stacktrace
+                ./gradlew ":app:assemble${GULU_FLAVOR^}Release" $LEGACY_TASK --stacktrace
               else
-                ./gradlew ":app:assemble${GULU_FLAVOR^}Debug" --stacktrace
+                ./gradlew ":app:assemble${GULU_FLAVOR^}Debug" $LEGACY_TASK --stacktrace
               fi
               ;;
           esac
@@ -449,13 +460,47 @@ jobs:
             echo "⚠️ 没有可用的签名/对齐工具，按原样输出（老机器可能装不上）"
             cp "$SRC_APK" "${APK_FILENAME}"
           fi
+          # 老系统版（legacy44）是独立小包，有产物就跟着一起输出、对齐重签，命名加 -legacy 后缀。
+          LEGACY_APK_FILENAME="gulu-${VERSION}${SUFFIX}-legacy.apk"
+          echo "legacy_apk_filename=$LEGACY_APK_FILENAME" >> $GITHUB_OUTPUT
+          LEGACY_SRC=""
+          if [ -f "legacy44/build/outputs/apk/release/legacy44-release.apk" ]; then
+            LEGACY_SRC="legacy44/build/outputs/apk/release/legacy44-release.apk"
+          elif [ -f "legacy44/build/outputs/apk/debug/legacy44-debug.apk" ]; then
+            LEGACY_SRC="legacy44/build/outputs/apk/debug/legacy44-debug.apk"
+          fi
+          if [ -n "$LEGACY_SRC" ] && [ -f "$LEGACY_SRC" ]; then
+            if [ -n "${GULU_KEYSTORE:-}" ] && [ -f "${GULU_KEYSTORE}" ] && [ -x "$ZIPALIGN" ]; then
+              echo "对齐并重签老系统版：$LEGACY_SRC"
+              "$ZIPALIGN" -f -p 4 "$LEGACY_SRC" "${LEGACY_APK_FILENAME}.tmp"
+              "$APKSIGNER" sign \
+                --ks "$GULU_KEYSTORE" \
+                --ks-pass "pass:${GULU_KEYSTORE_PASSWORD}" \
+                --ks-key-alias "${GULU_KEY_ALIAS}" \
+                --key-pass "pass:${GULU_KEY_PASSWORD}" \
+                --v1-signing-enabled true \
+                --v2-signing-enabled true \
+                --v3-signing-enabled true \
+                "${LEGACY_APK_FILENAME}.tmp"
+              mv "${LEGACY_APK_FILENAME}.tmp" "${LEGACY_APK_FILENAME}"
+            else
+              cp "$LEGACY_SRC" "${LEGACY_APK_FILENAME}"
+            fi
+            echo "✅ 老系统版已输出：$LEGACY_APK_FILENAME"
+          fi
           echo "正在打包纯净源码..."
           cd coreapp
           zip -rq "../${SOURCE_FILENAME}" . -x ".git/*" ".github/*" "gulu.md" "*.zip" "*.apk"
           cd ..
           
           echo "正在组合打包源码和 apk..."
-          zip -rq "${SOURCE_APK}" "${APK_FILENAME}" "${SOURCE_FILENAME}"
+          # 混合包（TG 推的就是这个文件）里放全所有包：主包 + 老系统版（有的话）+ 源码。
+          # 老系统版只有带 legacy44 模块的分支才有，其它分支这里是空的，跟以前一样两个文件。
+          LEGACY_IN_BUNDLE=""
+          if [ -n "${LEGACY_APK_FILENAME:-}" ] && [ -f "${LEGACY_APK_FILENAME:-}" ]; then
+            LEGACY_IN_BUNDLE="$LEGACY_APK_FILENAME"
+          fi
+          zip -rq "${SOURCE_APK}" "${APK_FILENAME}" "${SOURCE_FILENAME}" $LEGACY_IN_BUNDLE
           rm -rf coreapp
           echo "✅ 产物打包准备完成！"
       # ==========================================================
@@ -520,11 +565,16 @@ jobs:
           echo "正在向目标仓库 ($REPO) 发布 GitHub Release (Tag: $TAG_NAME)..."
           NOTES="📌 **KGulu 自动构建发布**\n* **应用版本**: \`$VERSIONS\`"
           
+          LEGACY_APK_FILENAME="${{ steps.package_prep.outputs.legacy_apk_filename }}"
+          LEGACY_ASSET=""
+          if [ -n "$LEGACY_APK_FILENAME" ] && [ -f "$LEGACY_APK_FILENAME" ]; then
+            LEGACY_ASSET="$LEGACY_APK_FILENAME"
+          fi
           if gh release view "$TAG_NAME" --repo "$REPO" &>/dev/null; then
-            gh release upload "$TAG_NAME" "${APK_FILENAME}" "${SOURCE_FILENAME}" --repo "$REPO" --clobber
+            gh release upload "$TAG_NAME" "${APK_FILENAME}" "${SOURCE_FILENAME}" $LEGACY_ASSET --repo "$REPO" --clobber
             gh release edit "$TAG_NAME" --repo "$REPO" --title "KGulu 发布 $VERSIONS" --notes "$NOTES"
           else
-            gh release create "$TAG_NAME" "${APK_FILENAME}" "${SOURCE_FILENAME}" \
+            gh release create "$TAG_NAME" "${APK_FILENAME}" "${SOURCE_FILENAME}" $LEGACY_ASSET \
               --repo "$REPO" \
               --title "KGulu 发布 $VERSIONS" \
               --notes "$NOTES"
