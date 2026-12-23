@@ -373,7 +373,7 @@ jobs:
           # 文件名后缀：只取源码首行注释 // gulu-version-tag: xxx 里的分支名
           #   main 或没有这一行 → 不加后缀；其它任意名字 → 加 -<那个名字>
           TAG_LINE_NAME=$(head -1 app/build.gradle.kts 2>/dev/null || true)
-          BRANCH_TAG=$(printf '%s' "$TAG_LINE_NAME" | sed -n 's:.*gulu-version-tag:[[:space:]]*\([^[:space:]]*\).*:\1:p')
+          BRANCH_TAG=$(printf '%s' "$TAG_LINE_NAME" | sed -n 's|.*gulu-version-tag:[[:space:]]*\([^[:space:]]*\).*|\1|p')
           case "$BRANCH_TAG" in
             ""|main|Main|MAIN) SUFFIX=""; BRANCH_NAME="" ;;
             *) SUFFIX="-$BRANCH_TAG"; BRANCH_NAME="$BRANCH_TAG" ;;
@@ -619,4 +619,5 @@ jobs:
           }
           # 3. 仅通过 API 上传 update.json 到目标仓库的 release/update.json
           upload_via_curl "update.json" "release/update.json"
-          echo "✅ update.json 已成功通过 API 上传至目标仓库的 release 目录！
+          echo "✅ update.json 已成功通过 API 上传至目标仓库的 release 目录！"
+#（注：内容由AI生成）
