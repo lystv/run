@@ -670,4 +670,3 @@ jobs:
           # 3. 仅通过 API 上传 update.json 到目标仓库的 release/update.json
           upload_via_curl "update.json" "release/update.json"
           echo "✅ update.json 已成功通过 API 上传至目标仓库的 release 目录！"
-#（注：内容由AI生成）
