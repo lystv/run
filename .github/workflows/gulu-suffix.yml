@@ -33,6 +33,11 @@ on:
         required: false
         default: false
         type: boolean
+      msg:
+        description: '本次更新说明（1–3 条，留空则沿用 update.json 里的 msg）'
+        required: false
+        default: ''
+        type: string
       signing:
         description: 'Signing mode: auto / signed / debug'
         required: false
@@ -504,6 +509,22 @@ jobs:
           rm -rf coreapp
           echo "✅ 产物打包准备完成！"
       # ==========================================================
+      # ✏️ 本次更新说明：手动触发时填了就覆盖 update.json 的 msg
+      # ==========================================================
+      - name: ✏️ 写入本次更新说明
+        if: ${{ github.event.inputs.msg != '' }}
+        env:
+          INPUT_MSG: ${{ github.event.inputs.msg }}
+        run: |
+          # 只改 msg 一个字段，url / zip / version / code 全部原样保留，绝不重建整个文件。
+          if [ ! -f update.json ]; then
+            echo "⚠️ 工作目录里没有 update.json，跳过改写（后面的步骤会按默认值新建）。"
+            exit 0
+          fi
+          jq --arg m "$INPUT_MSG" '.msg = $m' update.json > update.tmp && mv update.tmp update.json
+          echo "✅ 本次说明已写入 update.json，当前内容："
+          cat update.json
+      # ==========================================================
       # 📢 流程二：Telegram 通知推送
       # ==========================================================
       - name: 📢 推送通知至 Telegram
@@ -533,6 +554,14 @@ jobs:
           # Telegram 的 caption 硬上限是 1024 字符，超了整条消息就发不出去。
           # 所以只在「说明太长」时裁掉说明的尾巴，标题和版本永远保留，且尽量在换行处收尾，
           # 依然是「文件 + 说明」一条消息，不额外补发任何文本。
+          # 说明本身再限一道：超过 400 字符就按行收尾，防止历史长文（旧 msg）又滚成小作文。
+          MSG_CHARS=$(printf '%s' "$MSG_CONTENT" | wc -m)
+          if [ "$MSG_CHARS" -gt 400 ]; then
+            MSG_CONTENT=$(jq -rn --arg s "$MSG_CONTENT" '
+              ($s[0:395]) as $c
+              | ($c | split("\n") | if length > 1 then (.[0:(length - 1)] | join("\n")) else $c end) + "…"')
+            echo "⚠️ update.json 的 msg 有 ${MSG_CHARS} 字符，太长，已按行截到 400 字符以内；建议把 msg 改成本轮 1–3 条要点。"
+          fi
           PREFIX="${TITLE_PREFIX}: ${VERSIONS} "
           PREFIX_CHARS=$(printf '%s' "$PREFIX" | wc -m)
           ALLOW=$((1024 - PREFIX_CHARS - 5))
