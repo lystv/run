@@ -530,28 +530,43 @@ jobs:
             TITLE_PREFIX="📌 版本更新"
           fi
           FINAL_CAPTION="${TITLE_PREFIX}: ${VERSIONS} $MSG_CONTENT"
-          # Telegram 的 caption 上限是 1024 字符，超了直接回 400（caption is too long），而且秒回。
-          # 5.1 的更新说明偏长就会踩这个，主分支/4.4 说明短所以看不出来。
-          # 这里按字节截到 1000（中文 3 字节/字，字符数必然 < 1024），并把原始长度打出来备查。
-          CAPTION=$(printf '%s' "$FINAL_CAPTION" | head -c 1000)
-          echo "caption 原始字符数=${#FINAL_CAPTION}，截断后字节数=$(printf '%s' "$CAPTION" | wc -c)"
+          # ---- caption 裁剪 ----
+          # Telegram 的 caption 上限是 1024 字符，超了秒回 400。这里按「字符」裁（jq 按码点切），
+          # 不能按字节 head -c 裁：中文 3 字节/字，一刀切在半个汉字上就成了非法 UTF-8，
+          # Telegram 一样回 400（strings must be encoded in UTF-8），说明文字还是会丢。
+          CAPTION=$(jq -rn --arg s "$FINAL_CAPTION" '$s[0:1024]')
+          FULL_CHARS=$(printf '%s' "$FINAL_CAPTION" | wc -m)
+          CAPTION_CHARS=$(printf '%s' "$CAPTION" | wc -m)
+          if [ "$CAPTION" = "$FINAL_CAPTION" ]; then CAPTION_CUT="false"; else CAPTION_CUT="true"; fi
+          echo "caption 全文=${FULL_CHARS} 字符，随文件发送=${CAPTION_CHARS} 字符，是否截断=${CAPTION_CUT}"
+
+          # 说明文字单独发一条：sendMessage 上限 4096 字符，比 caption 宽得多，
+          # 所以长说明也能完整送达，不会被砍。
+          send_text() {
+            local TXT
+            TXT=$(jq -rn --arg s "$1" '$s[0:4000]')
+            curl -sS -w "\n%{http_code}" --max-time 60 --connect-timeout 10 \
+              -X POST "https://api.telegram.org/bot$TG_BOT_TOKEN/sendMessage" \
+              -F chat_id="$TG_CHAT_ID" \
+              --form-string text="$TXT" || printf '\n000'
+          }
+          # 发文件：带上 caption 就一起发，传空字符串就只发纯文件。
+          send_doc() {
+            if [ -n "$1" ]; then
+              curl -sS -w "\n%{http_code}" --max-time 300 --connect-timeout 10 \
+                -X POST "https://api.telegram.org/bot$TG_BOT_TOKEN/sendDocument" \
+                -F chat_id="$TG_CHAT_ID" \
+                -F document=@"$SOURCE_APK" \
+                --form-string caption="$1" || printf '\n000'
+            else
+              curl -sS -w "\n%{http_code}" --max-time 300 --connect-timeout 10 \
+                -X POST "https://api.telegram.org/bot$TG_BOT_TOKEN/sendDocument" \
+                -F chat_id="$TG_CHAT_ID" \
+                -F document=@"$SOURCE_APK" || printf '\n000'
+            fi
+          }
           if [ -f "$SOURCE_APK" ]; then
             echo "正在发送文件到 Telegram: $SOURCE_APK（$(du -h "$SOURCE_APK" | cut -f1)）"
-            # 用 --form-string 传 caption：-F 会把文本里的 ; @ < 当控制符解析，导致请求体变形被 Telegram 拒掉。
-            send_doc() {
-              if [ -n "$1" ]; then
-                curl -sS -w "\n%{http_code}" --max-time 300 --connect-timeout 10 \
-                  -X POST "https://api.telegram.org/bot$TG_BOT_TOKEN/sendDocument" \
-                  -F chat_id="$TG_CHAT_ID" \
-                  -F document=@"$SOURCE_APK" \
-                  --form-string caption="$1" || printf '\n000'
-              else
-                curl -sS -w "\n%{http_code}" --max-time 300 --connect-timeout 10 \
-                  -X POST "https://api.telegram.org/bot$TG_BOT_TOKEN/sendDocument" \
-                  -F chat_id="$TG_CHAT_ID" \
-                  -F document=@"$SOURCE_APK" || printf '\n000'
-              fi
-            }
             RESP="$(send_doc "$CAPTION")"
             BODY=$(printf '%s' "$RESP" | sed '$d')
             HTTP_STATUS=$(printf '%s' "$RESP" | tail -n1)
@@ -559,14 +574,23 @@ jobs:
             echo "TG 状态码=$HTTP_STATUS"
             echo "TG 返回=$BODY"
             if [ "$HTTP_STATUS" != "200" ]; then
-              # 打文失败（多半是 caption 相关）就摘掉 caption 再推一次，至少文件能送到，不会静默丢包。
-              echo "⚠️ 带打文推送失败，去掉 caption 重试一次..."
+              # 带说明推失败：文件单独再推一次（不丢包），说明改用 sendMessage 另发一条。
+              echo "⚠️ 带说明推送失败，改为「文件不带说明 + 说明单独发一条」重试..."
               RESP="$(send_doc "")"
               BODY=$(printf '%s' "$RESP" | sed '$d')
               HTTP_STATUS=$(printf '%s' "$RESP" | tail -n1)
               [ -z "$HTTP_STATUS" ] && HTTP_STATUS="000"
               echo "TG 重试状态码=$HTTP_STATUS"
               echo "TG 重试返回=$BODY"
+            fi
+            # 说明被裁过、或文件那条没成功，都把完整说明补发一条，保证更新内容不丢。
+            if [ "$CAPTION_CUT" = "true" ] || [ "$HTTP_STATUS" != "200" ]; then
+              TRESP="$(send_text "$FINAL_CAPTION")"
+              TBODY=$(printf '%s' "$TRESP" | sed '$d')
+              TSTATUS=$(printf '%s' "$TRESP" | tail -n1)
+              [ -z "$TSTATUS" ] && TSTATUS="000"
+              echo "TG 说明状态码=$TSTATUS"
+              echo "TG 说明返回=$TBODY"
             fi
             if [ "$HTTP_STATUS" = "200" ]; then
                echo "✅ Telegram 推送成功！"
