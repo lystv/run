@@ -559,7 +559,8 @@ jobs:
             echo "⚠️ update.json 的 msg 有 ${MSG_CHARS} 字符，太长，已按行截到 400 字符以内。"
           fi
           # caption 上限 1024 字符；标题+版本先占预算，剩下的给说明，裁的时候按行收尾。
-          PREFIX="${TITLE_PREFIX}: ${VERSIONS} \n"
+          # PREFIX="${TITLE_PREFIX}: ${VERSIONS} \n"
+          PREFIX="${TITLE_PREFIX}: ${VERSIONS}"$'\n'
           ALLOW=$((1024 - $(printf '%s' "$PREFIX" | wc -m) - 5))
           CAPTION=$(jq -rn --arg p "$PREFIX" --arg s "$MSG_CONTENT" --argjson n "$ALLOW" '
             if ($s | length) <= $n then $p + $s
