@@ -538,7 +538,7 @@ jobs:
           fi
           VERSIONS="${{ steps.package_prep.outputs.versions }}"
           SOURCE_APK="${{ steps.package_prep.outputs.source_apk }}"
-          
+
           MSG_CONTENT="无更新内容"
           if [ -f "update.json" ]; then
             MSG_CONTENT=$(jq -r '.msg // "无更新内容"' update.json)
@@ -550,21 +550,17 @@ jobs:
           else
             TITLE_PREFIX="📌 版本更新"
           fi
-          FINAL_CAPTION="${TITLE_PREFIX}: ${VERSIONS} $MSG_CONTENT"
-          # Telegram 的 caption 硬上限是 1024 字符，超了整条消息就发不出去。
-          # 所以只在「说明太长」时裁掉说明的尾巴，标题和版本永远保留，且尽量在换行处收尾，
-          # 依然是「文件 + 说明」一条消息，不额外补发任何文本。
-          # 说明本身再限一道：超过 400 字符就按行收尾，防止历史长文（旧 msg）又滚成小作文。
+          # 说明超过 400 字符就按行收尾，防止历史长文（旧 msg）又滚成小作文。
           MSG_CHARS=$(printf '%s' "$MSG_CONTENT" | wc -m)
           if [ "$MSG_CHARS" -gt 400 ]; then
             MSG_CONTENT=$(jq -rn --arg s "$MSG_CONTENT" '
               ($s[0:395]) as $c
               | ($c | split("\n") | if length > 1 then (.[0:(length - 1)] | join("\n")) else $c end) + "…"')
-            echo "⚠️ update.json 的 msg 有 ${MSG_CHARS} 字符，太长，已按行截到 400 字符以内；建议把 msg 改成本轮 1–3 条要点。"
+            echo "⚠️ update.json 的 msg 有 ${MSG_CHARS} 字符，太长，已按行截到 400 字符以内。"
           fi
+          # caption 上限 1024 字符；标题+版本先占预算，剩下的给说明，裁的时候按行收尾。
           PREFIX="${TITLE_PREFIX}: ${VERSIONS} "
-          PREFIX_CHARS=$(printf '%s' "$PREFIX" | wc -m)
-          ALLOW=$((1024 - PREFIX_CHARS - 5))
+          ALLOW=$((1024 - $(printf '%s' "$PREFIX" | wc -m) - 5))
           CAPTION=$(jq -rn --arg p "$PREFIX" --arg s "$MSG_CONTENT" --argjson n "$ALLOW" '
             if ($s | length) <= $n then $p + $s
             else
@@ -573,25 +569,40 @@ jobs:
               | $p + $cut + "…"
             end')
           echo "caption 字符数=$(printf '%s' "$CAPTION" | wc -m)（上限 1024），说明全文=$(printf '%s' "$MSG_CONTENT" | wc -m) 字符"
-          if [ -f "$SOURCE_APK" ]; then
-            echo "正在发送文件到 Telegram: $SOURCE_APK（$(du -h "$SOURCE_APK" | cut -f1)）"
-            RESP="$(curl -sS -w "\n%{http_code}" --max-time 300 --connect-timeout 10 \
+
+          if [ ! -f "$SOURCE_APK" ]; then
+            echo "⚠️ 找不到 $SOURCE_APK，跳过 Telegram 推送。"
+            exit 0
+          fi
+          echo "正在发送文件到 Telegram: $SOURCE_APK（$(du -h "$SOURCE_APK" | cut -f1)）"
+          # GitHub runner 到 api.telegram.org 这段大文件上传经常被中间设备掐掉，
+          # 典型报错就是 curl: (35) Recv failure: Connection reset by peer，随后拿到空返回 000。
+          # 三个措施：--http1.1 避开 HTTP/2 上传被 reset；-H "Expect:" 去掉 100-continue 等待；
+          # 再失败就 8 秒后重试，最多 3 次（前几次多半是瞬时断链）。
+          ATTEMPT=1
+          HTTP_STATUS=000
+          while [ $ATTEMPT -le 3 ]; do
+            HTTP_STATUS=$(curl -sS --http1.1 -H "Expect:" \
+              -o /tmp/tg_body.json -w "%{http_code}" \
+              --max-time 300 --connect-timeout 15 \
               -X POST "https://api.telegram.org/bot$TG_BOT_TOKEN/sendDocument" \
               -F chat_id="$TG_CHAT_ID" \
               -F document=@"$SOURCE_APK" \
-              --form-string caption="$CAPTION" || printf '\n000')"
-            BODY=$(printf '%s' "$RESP" | sed '$d')
-            HTTP_STATUS=$(printf '%s' "$RESP" | tail -n1)
-            [ -z "$HTTP_STATUS" ] && HTTP_STATUS="000"
-            echo "TG 状态码=$HTTP_STATUS"
-            echo "TG 返回=$BODY"
+              --form-string caption="$CAPTION" || echo "000")
+            BODY=$(head -c 400 /tmp/tg_body.json 2>/dev/null || true)
+            echo "第 ${ATTEMPT} 次：状态码=${HTTP_STATUS} 返回=${BODY}"
             if [ "$HTTP_STATUS" = "200" ]; then
-               echo "✅ Telegram 推送成功！"
-            else
-               echo "⚠️ Telegram 推送失败或超时，HTTP 状态码: $HTTP_STATUS，已自动忽略..."
+              echo "✅ Telegram 推送成功！"
+              break
             fi
-          else
-            echo "⚠️ 找不到 $SOURCE_APK，跳过 Telegram 推送。"
+            ATTEMPT=$((ATTEMPT + 1))
+            if [ $ATTEMPT -le 3 ]; then
+              echo "8 秒后重试..."
+              sleep 8
+            fi
+          done
+          if [ "$HTTP_STATUS" != "200" ]; then
+            echo "⚠️ Telegram 推送失败或超时，HTTP 状态码: $HTTP_STATUS，已自动忽略..."
           fi
       # ==========================================================
       # 🚀 流程三：独立发布 GitHub Releases 与附件挂载至目标仓库
