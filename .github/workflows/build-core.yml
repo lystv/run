@@ -1,0 +1,123 @@
+name: build-core
+on:
+  workflow_dispatch:
+    inputs:
+      mihomo_ref:
+        description: "Mihomo 版本 (tag/branch)"
+        default: "v1.19.16"
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: 拉 Mihomo 源码
+        run: |
+          git clone --depth 1 --branch "${{ inputs.mihomo_ref }}" \
+            https://github.com/MetaCubeX/mihomo.git mihomo
+      - name: 写桥接层 (Go 导出 + JNI)
+        run: |
+          mkdir -p bridge
+          cat > bridge/main.go <<'GO'
+          package main
+
+          /*
+          #include <stdlib.h>
+          */
+          import "C"
+          import (
+              "os"
+              "path/filepath"
+              "unsafe"
+
+              "github.com/metacubex/mihomo/config"
+              "github.com/metacubex/mihomo/constant"
+              "github.com/metacubex/mihomo/hub"
+              "github.com/metacubex/mihomo/hub/executor"
+          )
+
+          //export QlInit
+          func QlInit(home *C.char) {
+              constant.SetHomeDir(C.GoString(home))
+          }
+
+          //export QlStart
+          func QlStart(cfgPath *C.char) *C.char {
+              p := C.GoString(cfgPath)
+              data, err := os.ReadFile(p)
+              if err != nil { return C.CString(err.Error()) }
+              cfg, err := config.ParseWithBytes(data)
+              if err != nil { return C.CString(err.Error()) }
+              if err := hub.Parse(cfg); err != nil {
+                  return C.CString(err.Error())
+              }
+              _ = filepath.Dir(p)
+              return nil
+          }
+
+          //export QlStop
+          func QlStop() { executor.Shutdown() }
+
+          //export QlFree
+          func QlFree(p *C.char) { C.free(unsafe.Pointer(p)) }
+
+          func main() {}
+          GO
+          cat > bridge/go.mod <<'MOD'
+          module qlcore
+          go 1.24
+          require github.com/metacubex/mihomo v0.0.0
+          replace github.com/metacubex/mihomo => ../mihomo
+          MOD
+          cat > bridge/jni.c <<'JNI'
+          #include <jni.h>
+          #include <stdlib.h>
+          char* QlStart(const char*);
+          void QlInit(const char*);
+          void QlStop(void);
+          void QlFree(char*);
+          JNIEXPORT void JNICALL
+          Java_ql_browser_proxy_CoreBridge_nativeInit(JNIEnv* e, jclass c, jstring home){
+              const char* s = (*e)->GetStringUTFChars(e, home, 0);
+              QlInit(s); (*e)->ReleaseStringUTFChars(e, home, s);
+          }
+          JNIEXPORT jstring JNICALL
+          Java_ql_browser_proxy_CoreBridge_nativeStart(JNIEnv* e, jclass c, jstring cfg){
+              const char* s = (*e)->GetStringUTFChars(e, cfg, 0);
+              char* err = QlStart(s);
+              (*e)->ReleaseStringUTFChars(e, cfg, s);
+              if (!err) return NULL;
+              jstring r = (*e)->NewStringUTF(e, err);
+              QlFree(err); return r;
+          }
+          JNIEXPORT void JNICALL
+          Java_ql_browser_proxy_CoreBridge_nativeStop(JNIEnv* e, jclass c){ QlStop(); }
+          JNI
+      - name: 编译 arm64 内核
+        run: |
+          NDK=$ANDROID_NDK_LATEST_HOME
+          TC=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
+          export CC=$TC/aarch64-linux-android24-clang
+          export CXX=$TC/aarch64-linux-android24-clang++
+          cd bridge
+          go mod tidy
+          CGO_ENABLED=1 GOOS=android GOARCH=arm64 \
+            go build -buildmode=c-shared -trimpath \
+            -ldflags="-w -s" -tags with_gvisor \
+            -o libclash.so .
+          $CC -shared -fPIC jni.c -L. -lclash -o libqlbridge.so
+          zip -j ../core.zip libclash.so libqlbridge.so
+          ls -lh ../core.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core
+          path: core.zip
+      - name: 发布 Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: core.zip
