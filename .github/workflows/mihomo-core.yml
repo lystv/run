@@ -28,6 +28,7 @@ jobs:
           	"context"
           	"crypto/tls"
           	"net"
+          	"net/netip"
           	"strconv"
 
           	"github.com/daeuniverse/outbound/netproxy"
@@ -85,6 +86,23 @@ jobs:
           	return w.PacketConn.WriteTo(b, w.raddr)
           }
           func (w *packetConnWrapper) RemoteAddr() net.Addr { return w.raddr }
+          func (w *packetConnWrapper) ReadFrom(p []byte) (int, netip.AddrPort, error) {
+          	n, addr, err := w.PacketConn.ReadFrom(p)
+          	if err != nil {
+          		return n, netip.AddrPort{}, err
+          	}
+          	if ua, ok := addr.(*net.UDPAddr); ok {
+          		return n, ua.AddrPort(), nil
+          	}
+          	return n, netip.AddrPort{}, nil
+          }
+          func (w *packetConnWrapper) WriteTo(p []byte, addr string) (int, error) {
+          	ua, err := net.ResolveUDPAddr("udp", addr)
+          	if err != nil {
+          		return 0, err
+          	}
+          	return w.PacketConn.WriteTo(p, ua)
+          }
           func (w *packetConnWrapper) LocalAddr() net.Addr  { return w.PacketConn.LocalAddr() }
 
           type netConnWrapper struct{ netproxy.Conn }
@@ -201,6 +219,7 @@ jobs:
           */
           import "C"
           import (
+              "fmt"
               "os"
               "path/filepath"
               "unsafe"
@@ -215,7 +234,12 @@ jobs:
           }
 
           //export QlStart
-          func QlStart(cfgPath *C.char) *C.char {
+          func QlStart(cfgPath *C.char) (ret *C.char) {
+              defer func() {
+                  if r := recover(); r != nil {
+                      ret = C.CString(fmt.Sprintf("panic: %v", r))
+                  }
+              }()
               p := C.GoString(cfgPath)
               data, err := os.ReadFile(p)
               if err != nil { return C.CString(err.Error()) }
