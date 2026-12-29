@@ -34,10 +34,8 @@ jobs:
               "path/filepath"
               "unsafe"
 
-              "github.com/metacubex/mihomo/config"
               "github.com/metacubex/mihomo/constant"
               "github.com/metacubex/mihomo/hub"
-              "github.com/metacubex/mihomo/hub/executor"
           )
 
           //export QlInit
@@ -50,9 +48,7 @@ jobs:
               p := C.GoString(cfgPath)
               data, err := os.ReadFile(p)
               if err != nil { return C.CString(err.Error()) }
-              cfg, err := config.ParseWithBytes(data)
-              if err != nil { return C.CString(err.Error()) }
-              if err := hub.Parse(cfg); err != nil {
+              if err := hub.Parse(data); err != nil {
                   return C.CString(err.Error())
               }
               _ = filepath.Dir(p)
@@ -60,7 +56,7 @@ jobs:
           }
 
           //export QlStop
-          func QlStop() { executor.Shutdown() }
+          func QlStop() { hub.Parse([]byte("mixed-port: 0\n")) }
 
           //export QlFree
           func QlFree(p *C.char) { C.free(unsafe.Pointer(p)) }
