@@ -87,6 +87,11 @@ jobs:
           func (w *packetConnWrapper) RemoteAddr() net.Addr { return w.raddr }
           func (w *packetConnWrapper) LocalAddr() net.Addr  { return w.PacketConn.LocalAddr() }
 
+          type netConnWrapper struct{ netproxy.Conn }
+
+          func (w *netConnWrapper) LocalAddr() net.Addr  { return &net.TCPAddr{} }
+          func (w *netConnWrapper) RemoteAddr() net.Addr { return &net.TCPAddr{} }
+
           func (j *Juicity) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
           	return j.DialContextWithDialer(ctx, dialer.NewDialer(j.DialOptions()...), metadata)
           }
@@ -96,7 +101,7 @@ jobs:
           	if err != nil {
           		return nil, err
           	}
-          	return NewConn(conn, j), nil
+          	return NewConn(&netConnWrapper{Conn: conn}, j), nil
           }
 
           func (j *Juicity) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
@@ -161,7 +166,7 @@ jobs:
           			UDP:         true,
           			Interface:   option.Interface,
           			RoutingMark: option.RoutingMark,
-          			Prefer:      option.IPVersion,
+          			Prefer:      C.NewDNSPrefer(option.IPVersion),
           		}),
           		option: &option,
           		dialer: d,
