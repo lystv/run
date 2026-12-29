@@ -19,6 +19,172 @@ jobs:
         run: |
           git clone --depth 1 --branch "${{ inputs.mihomo_ref }}" \
             https://github.com/MetaCubeX/mihomo.git mihomo
+      - name: 注入 juicity 适配器 (非官方补丁)
+        run: |
+          cat > mihomo/adapter/outbound/juicity.go <<'GOEOF'
+package outbound
+
+import (
+	"context"
+	"crypto/tls"
+	"net"
+	"strconv"
+
+	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/daeuniverse/outbound/protocol"
+	"github.com/daeuniverse/outbound/protocol/juicity"
+	"github.com/metacubex/mihomo/component/dialer"
+	C "github.com/metacubex/mihomo/constant"
+)
+
+type Juicity struct {
+	*Base
+	option *JuicityOption
+	dialer netproxy.Dialer
+}
+
+type JuicityOption struct {
+	BasicOption
+	Name                 string   `proxy:"name"`
+	Server               string   `proxy:"server"`
+	Port                 int      `proxy:"port"`
+	UUID                 string   `proxy:"uuid"`
+	Password             string   `proxy:"password"`
+	SNI                  string   `proxy:"sni,omitempty"`
+	ALPN                 []string `proxy:"alpn,omitempty"`
+	CongestionController string   `proxy:"congestion-controller,omitempty"`
+	SkipCertVerify       bool     `proxy:"skip-cert-verify,omitempty"`
+	DisableSni           bool     `proxy:"disable-sni,omitempty"`
+}
+
+// nextDialer 适配 netproxy.Dialer（UDP 拨号到 juicity 服务器）
+type juicityNextDialer struct{ d C.Dialer }
+
+func (n *juicityNextDialer) DialContext(ctx context.Context, network, addr string) (netproxy.Conn, error) {
+	udpAddr, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		return nil, err
+	}
+	pc, err := n.d.ListenPacket(ctx, "udp", "", udpAddr.AddrPort())
+	if err != nil {
+		return nil, err
+	}
+	return &packetConnWrapper{PacketConn: pc, raddr: udpAddr}, nil
+}
+
+type packetConnWrapper struct {
+	net.PacketConn
+	raddr net.Addr
+}
+
+func (w *packetConnWrapper) Read(b []byte) (int, error) {
+	n, _, err := w.PacketConn.ReadFrom(b)
+	return n, err
+}
+func (w *packetConnWrapper) Write(b []byte) (int, error) {
+	return w.PacketConn.WriteTo(b, w.raddr)
+}
+func (w *packetConnWrapper) RemoteAddr() net.Addr { return w.raddr }
+func (w *packetConnWrapper) LocalAddr() net.Addr  { return w.PacketConn.LocalAddr() }
+
+func (j *Juicity) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
+	return j.DialContextWithDialer(ctx, dialer.NewDialer(j.DialOptions()...), metadata)
+}
+
+func (j *Juicity) DialContextWithDialer(ctx context.Context, d C.Dialer, metadata *C.Metadata) (C.Conn, error) {
+	conn, err := j.dialer.DialContext(ctx, "tcp", metadata.RemoteAddress())
+	if err != nil {
+		return nil, err
+	}
+	return NewConn(conn, j), nil
+}
+
+func (j *Juicity) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
+	return j.ListenPacketWithDialer(ctx, dialer.NewDialer(j.DialOptions()...), metadata)
+}
+
+func (j *Juicity) ListenPacketWithDialer(ctx context.Context, d C.Dialer, metadata *C.Metadata) (C.PacketConn, error) {
+	conn, err := j.dialer.DialContext(ctx, "udp", metadata.RemoteAddress())
+	if err != nil {
+		return nil, err
+	}
+	if pc, ok := conn.(net.PacketConn); ok {
+		return newPacketConn(pc, j), nil
+	}
+	return nil, err
+}
+
+func (j *Juicity) SupportWithDialer() C.NetWork { return C.ALLNet }
+
+func NewJuicity(option JuicityOption) (*Juicity, error) {
+	addr := net.JoinHostPort(option.Server, strconv.Itoa(option.Port))
+	serverName := option.Server
+	if option.SNI != "" {
+		serverName = option.SNI
+	}
+	tlsConfig := &tls.Config{
+		ServerName:         serverName,
+		InsecureSkipVerify: option.SkipCertVerify,
+		MinVersion:         tls.VersionTLS13,
+	}
+	if option.ALPN != nil {
+		tlsConfig.NextProtos = option.ALPN
+	} else {
+		tlsConfig.NextProtos = []string{"h3"}
+	}
+	if option.DisableSni {
+		tlsConfig.ServerName = ""
+		tlsConfig.InsecureSkipVerify = true
+	}
+	cc := option.CongestionController
+	if cc == "" {
+		cc = "bbr"
+	}
+	next := &juicityNextDialer{d: dialer.NewDialer()}
+	d, err := juicity.NewDialer(next, protocol.Header{
+		ProxyAddress: addr,
+		SNI:          serverName,
+		Feature1:     cc,
+		TlsConfig:    tlsConfig,
+		User:         option.UUID,
+		Password:     option.Password,
+		IsClient:     true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &Juicity{
+		Base: NewBase(BaseOption{
+			Name:        option.Name,
+			Addr:        addr,
+			Type:        C.Tuic,
+			UDP:         true,
+			Interface:   option.Interface,
+			RoutingMark: option.RoutingMark,
+			Prefer:      option.IPVersion,
+		}),
+		option: &option,
+		dialer: d,
+	}, nil
+}
+GOEOF
+          python3 - <<'PYEOF'
+          import pathlib
+          p = pathlib.Path("mihomo/adapter/parser.go"); s = p.read_text()
+          old = '\tcase "tuic":'
+          new = '''\tcase "juicity":
+          \t\tjuicityOption := &outbound.JuicityOption{}
+          \t\terr = decoder.Decode(mapping, juicityOption)
+          \t\tif err != nil {
+          \t\t\tbreak
+          \t\t}
+          \t\tproxy, err = outbound.NewJuicity(*juicityOption)
+          \tcase "tuic":'''
+          assert old in s
+          p.write_text(s.replace(old, new, 1))
+          print("parser patched")
+          PYEOF
+          cd mihomo && go get github.com/daeuniverse/outbound@latest && go mod tidy
       - name: 写桥接层 (Go 导出 + JNI)
         run: |
           mkdir -p bridge
