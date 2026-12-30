@@ -216,7 +216,10 @@ jobs:
 
           /*
           #include <stdlib.h>
-          int ql_protect(int fd);
+          __attribute__((weak)) int ql_protect(int fd);
+          static int ql_protect_safe(int fd){
+              return ql_protect ? ql_protect(fd) : 0;
+          }
           */
           import "C"
           import (
@@ -240,7 +243,7 @@ jobs:
               dialer.DefaultSocketHook = func(network, address string,
                   conn syscall.RawConn) error {
                   return conn.Control(func(fd uintptr) {
-                      C.ql_protect(C.int(fd))
+                      C.ql_protect_safe(C.int(fd))
                   })
               }
               if f, err := os.OpenFile(filepath.Join(h, "core.log"),
