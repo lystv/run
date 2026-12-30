@@ -287,8 +287,17 @@ jobs:
           #include <jni.h>
           #include <stdlib.h>
           static JavaVM* g_vm;
+          static jclass g_cls;
           JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* r){
-              g_vm = vm; return JNI_VERSION_1_6;
+              g_vm = vm;
+              JNIEnv* e = 0;
+              if ((*vm)->GetEnv(vm, (void**)&e, JNI_VERSION_1_6)
+                  == JNI_OK) {
+                  jclass c = (*e)->FindClass(e,
+                      "ql/browser/proxy/QlVpnService");
+                  if (c) g_cls = (*e)->NewGlobalRef(e, c);
+              }
+              return JNI_VERSION_1_6;
           }
           int ql_protect(int fd){
               if (!g_vm) return 0;
@@ -300,14 +309,12 @@ jobs:
                       != JNI_OK) return 0;
                   attached = 1;
               }
-              jclass cls = (*e)->FindClass(e,
-                  "ql/browser/proxy/QlVpnService");
               int ok = 0;
-              if (cls) {
-                  jmethodID m = (*e)->GetStaticMethodID(e, cls,
+              if (g_cls) {
+                  jmethodID m = (*e)->GetStaticMethodID(e, g_cls,
                       "protectFd", "(I)Z");
-                  if (m) ok = (*e)->CallStaticBooleanMethod(e, cls, m, fd);
-                  (*e)->DeleteLocalRef(e, cls);
+                  if (m) ok = (*e)->CallStaticBooleanMethod(
+                      e, g_cls, m, fd);
               }
               if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
               if (attached) (*g_vm)->DetachCurrentThread(g_vm);
