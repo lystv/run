@@ -216,6 +216,7 @@ jobs:
 
           /*
           #include <stdlib.h>
+          int ql_protect(int fd);
           */
           import "C"
           import (
@@ -224,6 +225,9 @@ jobs:
               "path/filepath"
               "unsafe"
 
+              "syscall"
+
+              "github.com/metacubex/mihomo/component/dialer"
               "github.com/metacubex/mihomo/constant"
               "github.com/metacubex/mihomo/hub"
               log "github.com/sirupsen/logrus"
@@ -233,6 +237,12 @@ jobs:
           func QlInit(home *C.char) {
               h := C.GoString(home)
               constant.SetHomeDir(h)
+              dialer.DefaultSocketHook = func(network, address string,
+                  conn syscall.RawConn) error {
+                  return conn.Control(func(fd uintptr) {
+                      C.ql_protect(C.int(fd))
+                  })
+              }
               if f, err := os.OpenFile(filepath.Join(h, "core.log"),
                   os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644); err == nil {
                   log.SetOutput(f)
@@ -273,6 +283,33 @@ jobs:
           cat > bridge/jni.c <<'JNI'
           #include <jni.h>
           #include <stdlib.h>
+          static JavaVM* g_vm;
+          JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* r){
+              g_vm = vm; return JNI_VERSION_1_6;
+          }
+          int ql_protect(int fd){
+              if (!g_vm) return 0;
+              JNIEnv* e = 0;
+              int attached = 0;
+              if ((*g_vm)->GetEnv(g_vm, (void**)&e, JNI_VERSION_1_6)
+                  != JNI_OK) {
+                  if ((*g_vm)->AttachCurrentThread(g_vm, &e, 0)
+                      != JNI_OK) return 0;
+                  attached = 1;
+              }
+              jclass cls = (*e)->FindClass(e,
+                  "ql/browser/proxy/QlVpnService");
+              int ok = 0;
+              if (cls) {
+                  jmethodID m = (*e)->GetStaticMethodID(e, cls,
+                      "protectFd", "(I)Z");
+                  if (m) ok = (*e)->CallStaticBooleanMethod(e, cls, m, fd);
+                  (*e)->DeleteLocalRef(e, cls);
+              }
+              if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
+              if (attached) (*g_vm)->DetachCurrentThread(g_vm);
+              return ok;
+          }
           char* QlStart(const char*);
           void QlInit(const char*);
           void QlStop(void);
