@@ -1,0 +1,368 @@
+name: build-core
+on:
+  workflow_dispatch:
+    inputs:
+      mihomo_ref:
+        description: "Mihomo 版本 (tag/branch)"
+        default: "v1.19.16"
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+      - name: 拉 Mihomo 源码
+        run: |
+          git clone --depth 1 --branch "${{ inputs.mihomo_ref }}" \
+            https://github.com/MetaCubeX/mihomo.git mihomo
+      - name: 注入 juicity 适配器 (非官方补丁)
+        run: |
+          cat > mihomo/adapter/outbound/juicity.go <<'GOEOF'
+          package outbound
+
+          import (
+          	"context"
+          	"crypto/tls"
+          	"net"
+          	"net/netip"
+          	"strconv"
+
+          	"github.com/daeuniverse/outbound/netproxy"
+          	"github.com/daeuniverse/outbound/protocol"
+          	"github.com/daeuniverse/outbound/protocol/juicity"
+          	"github.com/metacubex/mihomo/component/dialer"
+          	C "github.com/metacubex/mihomo/constant"
+          )
+
+          type Juicity struct {
+          	*Base
+          	option *JuicityOption
+          	dialer netproxy.Dialer
+          }
+
+          type JuicityOption struct {
+          	BasicOption
+          	Name                 string   `proxy:"name"`
+          	Server               string   `proxy:"server"`
+          	Port                 int      `proxy:"port"`
+          	UUID                 string   `proxy:"uuid"`
+          	Password             string   `proxy:"password"`
+          	SNI                  string   `proxy:"sni,omitempty"`
+          	ALPN                 []string `proxy:"alpn,omitempty"`
+          	CongestionController string   `proxy:"congestion-controller,omitempty"`
+          	SkipCertVerify       bool     `proxy:"skip-cert-verify,omitempty"`
+          	DisableSni           bool     `proxy:"disable-sni,omitempty"`
+          }
+
+          // nextDialer 适配 netproxy.Dialer（UDP 拨号到 juicity 服务器）
+          type juicityNextDialer struct{ d C.Dialer }
+
+          func (n *juicityNextDialer) DialContext(ctx context.Context, network, addr string) (netproxy.Conn, error) {
+          	udpAddr, err := net.ResolveUDPAddr("udp", addr)
+          	if err != nil {
+          		return nil, err
+          	}
+          	pc, err := n.d.ListenPacket(ctx, "udp", "", udpAddr.AddrPort())
+          	if err != nil {
+          		return nil, err
+          	}
+          	return &packetConnWrapper{PacketConn: pc, raddr: udpAddr}, nil
+          }
+
+          type packetConnWrapper struct {
+          	net.PacketConn
+          	raddr net.Addr
+          }
+
+          func (w *packetConnWrapper) Read(b []byte) (int, error) {
+          	n, _, err := w.PacketConn.ReadFrom(b)
+          	return n, err
+          }
+          func (w *packetConnWrapper) Write(b []byte) (int, error) {
+          	return w.PacketConn.WriteTo(b, w.raddr)
+          }
+          func (w *packetConnWrapper) RemoteAddr() net.Addr { return w.raddr }
+          func (w *packetConnWrapper) ReadFrom(p []byte) (int, netip.AddrPort, error) {
+          	n, addr, err := w.PacketConn.ReadFrom(p)
+          	if err != nil {
+          		return n, netip.AddrPort{}, err
+          	}
+          	if ua, ok := addr.(*net.UDPAddr); ok {
+          		return n, ua.AddrPort(), nil
+          	}
+          	return n, netip.AddrPort{}, nil
+          }
+          func (w *packetConnWrapper) WriteTo(p []byte, addr string) (int, error) {
+          	ua, err := net.ResolveUDPAddr("udp", addr)
+          	if err != nil {
+          		return 0, err
+          	}
+          	return w.PacketConn.WriteTo(p, ua)
+          }
+          func (w *packetConnWrapper) LocalAddr() net.Addr  { return w.PacketConn.LocalAddr() }
+
+          type netConnWrapper struct{ netproxy.Conn }
+
+          func (w *netConnWrapper) LocalAddr() net.Addr  { return &net.TCPAddr{} }
+          func (w *netConnWrapper) RemoteAddr() net.Addr { return &net.TCPAddr{} }
+
+          func (j *Juicity) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
+          	return j.DialContextWithDialer(ctx, dialer.NewDialer(j.DialOptions()...), metadata)
+          }
+
+          func (j *Juicity) DialContextWithDialer(ctx context.Context, d C.Dialer, metadata *C.Metadata) (C.Conn, error) {
+          	conn, err := j.dialer.DialContext(ctx, "tcp", metadata.RemoteAddress())
+          	if err != nil {
+          		return nil, err
+          	}
+          	return NewConn(&netConnWrapper{Conn: conn}, j), nil
+          }
+
+          func (j *Juicity) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
+          	return j.ListenPacketWithDialer(ctx, dialer.NewDialer(j.DialOptions()...), metadata)
+          }
+
+          func (j *Juicity) ListenPacketWithDialer(ctx context.Context, d C.Dialer, metadata *C.Metadata) (C.PacketConn, error) {
+          	conn, err := j.dialer.DialContext(ctx, "udp", metadata.RemoteAddress())
+          	if err != nil {
+          		return nil, err
+          	}
+          	if pc, ok := conn.(net.PacketConn); ok {
+          		return newPacketConn(pc, j), nil
+          	}
+          	return nil, err
+          }
+
+          func (j *Juicity) SupportWithDialer() C.NetWork { return C.ALLNet }
+
+          func NewJuicity(option JuicityOption) (*Juicity, error) {
+          	addr := net.JoinHostPort(option.Server, strconv.Itoa(option.Port))
+          	serverName := option.Server
+          	if option.SNI != "" {
+          		serverName = option.SNI
+          	}
+          	tlsConfig := &tls.Config{
+          		ServerName:         serverName,
+          		InsecureSkipVerify: option.SkipCertVerify,
+          		MinVersion:         tls.VersionTLS13,
+          	}
+          	if option.ALPN != nil {
+          		tlsConfig.NextProtos = option.ALPN
+          	} else {
+          		tlsConfig.NextProtos = []string{"h3"}
+          	}
+          	if option.DisableSni {
+          		tlsConfig.ServerName = ""
+          		tlsConfig.InsecureSkipVerify = true
+          	}
+          	cc := option.CongestionController
+          	if cc == "" {
+          		cc = "bbr"
+          	}
+          	next := &juicityNextDialer{d: dialer.NewDialer()}
+          	d, err := juicity.NewDialer(next, protocol.Header{
+          		ProxyAddress: addr,
+          		SNI:          serverName,
+          		Feature1:     cc,
+          		TlsConfig:    tlsConfig,
+          		User:         option.UUID,
+          		Password:     option.Password,
+          		IsClient:     true,
+          	})
+          	if err != nil {
+          		return nil, err
+          	}
+          	return &Juicity{
+          		Base: NewBase(BaseOption{
+          			Name:        option.Name,
+          			Addr:        addr,
+          			Type:        C.Tuic,
+          			UDP:         true,
+          			Interface:   option.Interface,
+          			RoutingMark: option.RoutingMark,
+          			Prefer:      C.NewDNSPrefer(option.IPVersion),
+          		}),
+          		option: &option,
+          		dialer: d,
+          	}, nil
+          }
+          GOEOF
+          python3 - <<'PYEOF'
+          import pathlib
+          p = pathlib.Path("mihomo/adapter/parser.go"); s = p.read_text()
+          old = '\tcase "tuic":'
+          new = '''\tcase "juicity":
+          \t\tjuicityOption := &outbound.JuicityOption{}
+          \t\terr = decoder.Decode(mapping, juicityOption)
+          \t\tif err != nil {
+          \t\t\tbreak
+          \t\t}
+          \t\tproxy, err = outbound.NewJuicity(*juicityOption)
+          \tcase "tuic":'''
+          assert old in s
+          p.write_text(s.replace(old, new, 1))
+          print("parser patched")
+          PYEOF
+          cd mihomo && go get github.com/daeuniverse/outbound@latest && go mod tidy
+      - name: 写桥接层 (Go 导出 + JNI)
+        run: |
+          mkdir -p bridge
+          cat > bridge/main.go <<'GO'
+          package main
+
+          /*
+          #include <stdlib.h>
+          __attribute__((weak)) int ql_protect(int fd);
+          static int ql_protect_safe(int fd){
+              return ql_protect ? ql_protect(fd) : 0;
+          }
+          */
+          import "C"
+          import (
+              "fmt"
+              "os"
+              "path/filepath"
+              "unsafe"
+
+              "syscall"
+
+              "github.com/metacubex/mihomo/component/dialer"
+              "github.com/metacubex/mihomo/constant"
+              "github.com/metacubex/mihomo/hub"
+              log "github.com/sirupsen/logrus"
+          )
+
+          //export QlInit
+          func QlInit(home *C.char) {
+              h := C.GoString(home)
+              constant.SetHomeDir(h)
+              dialer.DefaultSocketHook = func(network, address string,
+                  conn syscall.RawConn) error {
+                  return conn.Control(func(fd uintptr) {
+                      C.ql_protect_safe(C.int(fd))
+                  })
+              }
+              if f, err := os.OpenFile(filepath.Join(h, "core.log"),
+                  os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644); err == nil {
+                  log.SetOutput(f)
+              }
+          }
+
+          //export QlStart
+          func QlStart(cfgPath *C.char) (ret *C.char) {
+              defer func() {
+                  if r := recover(); r != nil {
+                      ret = C.CString(fmt.Sprintf("panic: %v", r))
+                  }
+              }()
+              p := C.GoString(cfgPath)
+              data, err := os.ReadFile(p)
+              if err != nil { return C.CString(err.Error()) }
+              if err := hub.Parse(data); err != nil {
+                  return C.CString(err.Error())
+              }
+              _ = filepath.Dir(p)
+              return nil
+          }
+
+          //export QlStop
+          func QlStop() { hub.Parse([]byte("mixed-port: 0\n")) }
+
+          //export QlFree
+          func QlFree(p *C.char) { C.free(unsafe.Pointer(p)) }
+
+          func main() {}
+          GO
+          cat > bridge/go.mod <<'MOD'
+          module qlcore
+          go 1.24
+          require github.com/metacubex/mihomo v0.0.0
+          replace github.com/metacubex/mihomo => ../mihomo
+          MOD
+          cat > bridge/jni.c <<'JNI'
+          #include <jni.h>
+          #include <stdlib.h>
+          static JavaVM* g_vm;
+          static jclass g_cls;
+          JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* r){
+              g_vm = vm;
+              JNIEnv* e = 0;
+              if ((*vm)->GetEnv(vm, (void**)&e, JNI_VERSION_1_6)
+                  == JNI_OK) {
+                  jclass c = (*e)->FindClass(e,
+                      "ql/browser/proxy/QlVpnService");
+                  if (c) g_cls = (*e)->NewGlobalRef(e, c);
+              }
+              return JNI_VERSION_1_6;
+          }
+          int ql_protect(int fd){
+              if (!g_vm) return 0;
+              JNIEnv* e = 0;
+              int attached = 0;
+              if ((*g_vm)->GetEnv(g_vm, (void**)&e, JNI_VERSION_1_6)
+                  != JNI_OK) {
+                  if ((*g_vm)->AttachCurrentThread(g_vm, &e, 0)
+                      != JNI_OK) return 0;
+                  attached = 1;
+              }
+              int ok = 0;
+              if (g_cls) {
+                  jmethodID m = (*e)->GetStaticMethodID(e, g_cls,
+                      "protectFd", "(I)Z");
+                  if (m) ok = (*e)->CallStaticBooleanMethod(
+                      e, g_cls, m, fd);
+              }
+              if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
+              if (attached) (*g_vm)->DetachCurrentThread(g_vm);
+              return ok;
+          }
+          char* QlStart(const char*);
+          void QlInit(const char*);
+          void QlStop(void);
+          void QlFree(char*);
+          JNIEXPORT void JNICALL
+          Java_ql_browser_proxy_CoreBridge_nativeInit(JNIEnv* e, jclass c, jstring home){
+              const char* s = (*e)->GetStringUTFChars(e, home, 0);
+              QlInit(s); (*e)->ReleaseStringUTFChars(e, home, s);
+          }
+          JNIEXPORT jstring JNICALL
+          Java_ql_browser_proxy_CoreBridge_nativeStart(JNIEnv* e, jclass c, jstring cfg){
+              const char* s = (*e)->GetStringUTFChars(e, cfg, 0);
+              char* err = QlStart(s);
+              (*e)->ReleaseStringUTFChars(e, cfg, s);
+              if (!err) return NULL;
+              jstring r = (*e)->NewStringUTF(e, err);
+              QlFree(err); return r;
+          }
+          JNIEXPORT void JNICALL
+          Java_ql_browser_proxy_CoreBridge_nativeStop(JNIEnv* e, jclass c){ QlStop(); }
+          JNI
+      - name: 编译 arm64 内核
+        run: |
+          NDK=$ANDROID_NDK_LATEST_HOME
+          TC=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
+          export CC=$TC/aarch64-linux-android24-clang
+          export CXX=$TC/aarch64-linux-android24-clang++
+          cd bridge
+          go mod tidy
+          CGO_ENABLED=1 GOOS=android GOARCH=arm64 \
+            go build -buildmode=c-shared -trimpath \
+            -ldflags="-w -s -extldflags=-Wl,-soname,libclash.so" -tags "with_gvisor cmfa" \
+            -o libclash.so .
+          $CC -shared -fPIC jni.c -L. -lclash -Wl,-rpath,'$ORIGIN' -o libqlbridge.so
+          zip -j ../core.zip libclash.so libqlbridge.so
+          ls -lh ../core.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core
+          path: core.zip
+      - name: 发布到 Release (mihomo 标签)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: mihomo
+          name: mihomo
+          files: core.zip
