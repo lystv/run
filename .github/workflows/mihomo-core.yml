@@ -230,9 +230,13 @@ jobs:
 
               "syscall"
 
+              "net/netip"
+
               "github.com/metacubex/mihomo/component/dialer"
               "github.com/metacubex/mihomo/constant"
               "github.com/metacubex/mihomo/hub"
+              "github.com/metacubex/mihomo/listener"
+              "github.com/metacubex/mihomo/tunnel"
               log "github.com/sirupsen/logrus"
           )
 
@@ -271,6 +275,42 @@ jobs:
 
           //export QlStop
           func QlStop() { hub.Parse([]byte("mixed-port: 0\n")) }
+
+          // QlPatchTun 只开关 TUN 监听，不整份重载配置。
+          // cmfa 标签下 embedMode 禁用 PATCH /configs，只能走这里；
+          // 整份 hub.Parse 重载在关 VPN 时会杀进程（实测）。
+          //export QlPatchTun
+          func QlPatchTun(enable C.int, fd C.int) (ret C.int) {
+              defer func() {
+                  if r := recover(); r != nil { ret = 0 }
+              }()
+              conf := listener.LastTunConf
+              conf.Enable = enable != 0
+              conf.FileDescriptor = int(fd)
+              conf.Stack = constant.TunGvisor
+              conf.MTU = 9000
+              conf.AutoRoute = false
+              conf.AutoDetectInterface = false
+              conf.EndpointIndependentNat = true
+              conf.DNSHijack = []string{"any:53"}
+              if len(conf.Inet4Address) == 0 {
+                  conf.Inet4Address = []netip.Prefix{
+                      netip.MustParsePrefix("172.19.0.1/30")}
+              }
+              listener.ReCreateTun(conf, tunnel.Tunnel)
+              return 1
+          }
+
+          //export QlSetMode
+          func QlSetMode(mode *C.char) (ret C.int) {
+              defer func() {
+                  if r := recover(); r != nil { ret = 0 }
+              }()
+              m, ok := tunnel.ModeMapping[C.GoString(mode)]
+              if !ok { return 0 }
+              tunnel.SetMode(m)
+              return 1
+          }
 
           //export QlFree
           func QlFree(p *C.char) { C.free(unsafe.Pointer(p)) }
@@ -324,6 +364,8 @@ jobs:
           void QlInit(const char*);
           void QlStop(void);
           void QlFree(char*);
+          int QlPatchTun(int, int);
+          int QlSetMode(const char*);
           JNIEXPORT void JNICALL
           Java_ql_browser_proxy_CoreBridge_nativeInit(JNIEnv* e, jclass c, jstring home){
               const char* s = (*e)->GetStringUTFChars(e, home, 0);
@@ -340,6 +382,17 @@ jobs:
           }
           JNIEXPORT void JNICALL
           Java_ql_browser_proxy_CoreBridge_nativeStop(JNIEnv* e, jclass c){ QlStop(); }
+          JNIEXPORT jboolean JNICALL
+          Java_ql_browser_proxy_CoreBridge_nativePatchTun(JNIEnv* e, jclass c, jboolean enable, jint fd){
+              return QlPatchTun(enable ? 1 : 0, fd) ? JNI_TRUE : JNI_FALSE;
+          }
+          JNIEXPORT jboolean JNICALL
+          Java_ql_browser_proxy_CoreBridge_nativeSetMode(JNIEnv* e, jclass c, jstring mode){
+              const char* s = (*e)->GetStringUTFChars(e, mode, 0);
+              int ok = QlSetMode(s);
+              (*e)->ReleaseStringUTFChars(e, mode, s);
+              return ok ? JNI_TRUE : JNI_FALSE;
+          }
           JNI
       - name: 编译 arm64 内核
         run: |
