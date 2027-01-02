@@ -1,0 +1,91 @@
+name: build-concord
+on:
+  workflow_dispatch:
+    inputs:
+      concord_ref:
+        description: "Concord 版本 (tag/branch)"
+        default: "main"
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+      - name: 拉 Concord 官方源码
+        run: |
+          git clone --depth 1 --branch "${{ inputs.concord_ref }}" \
+            https://github.com/concord-net/concord.git concord
+      - name: Rust 工具链 (仓库 rust-toolchain.toml 锁定)
+        run: |
+          cd concord
+          rustup show
+          rustup target add aarch64-linux-android
+      - name: 编译 arm64 libconcord.so
+        run: |
+          NDK=$ANDROID_NDK_LATEST_HOME
+          TC=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
+          export CC_aarch64_linux_android=$TC/aarch64-linux-android24-clang
+          export CXX_aarch64_linux_android=$TC/aarch64-linux-android24-clang++
+          export AR_aarch64_linux_android=$TC/llvm-ar
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TC/aarch64-linux-android24-clang
+          export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+          cd concord
+          cargo build --release -p concord-android --target aarch64-linux-android
+          find target/aarch64-linux-android/release -maxdepth 2 -name 'libconcord.so' -exec cp {} ../libconcord.so \;
+          ls -lh ../libconcord.so
+          $TC/llvm-nm -D ../libconcord.so | grep -i concord || true
+      - name: 编译 QL JNI 桥 libqlconcordbridge.so
+        run: |
+          NDK=$ANDROID_NDK_LATEST_HOME
+          TC=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
+          CC=$TC/aarch64-linux-android24-clang
+          cat > bridge.c <<'CEOF'
+          #include <jni.h>
+          #include <stdint.h>
+          #include <stddef.h>
+          /* Concord C ABI (concord-net/concord) */
+          extern uint64_t concord_open_callback(void (*cb)(const uint8_t*, size_t, void*), void* ctx);
+          extern int concord_send(uint64_t session, const uint8_t* data, size_t len);
+          extern void concord_close(uint64_t session);
+          extern int concord_adopt_fd(int fd);
+          static JavaVM* g_vm; static jobject g_cb;
+          static void on_frame(const uint8_t* d, size_t n, void* ctx){
+            JNIEnv* e; if((*g_vm)->AttachCurrentThread(g_vm,&e,0)!=0) return;
+            jclass c=(*e)->GetObjectClass(e,g_cb);
+            jmethodID m=(*e)->GetMethodID(e,c,"onConcordFrame","([B)V");
+            if(m){ jbyteArray a=(*e)->NewByteArray(e,(jsize)n);
+              (*e)->SetByteArrayRegion(e,a,0,(jsize)n,(const jbyte*)d);
+              (*e)->CallVoidMethod(e,g_cb,m,a); (*e)->DeleteLocalRef(e,a); }
+            (*g_vm)->DetachCurrentThread(g_vm);
+          }
+          JNIEXPORT jlong JNICALL Java_ql_browser_proxy_ConcordBridge_nativeOpen(JNIEnv* e,jclass c,jobject cb){
+            (*e)->GetJavaVM(e,&g_vm); g_cb=(*e)->NewGlobalRef(e,cb);
+            return (jlong)concord_open_callback(on_frame,0);
+          }
+          JNIEXPORT jboolean JNICALL Java_ql_browser_proxy_ConcordBridge_nativeSend(JNIEnv* e,jclass c,jlong s,jbyteArray a){
+            jsize n=(*e)->GetArrayLength(e,a); jbyte* b=(*e)->GetByteArrayElements(e,a,0);
+            int ok=concord_send((uint64_t)s,(const uint8_t*)b,(size_t)n);
+            (*e)->ReleaseByteArrayElements(e,a,b,JNI_ABORT); return ok?JNI_TRUE:JNI_FALSE;
+          }
+          JNIEXPORT void JNICALL Java_ql_browser_proxy_ConcordBridge_nativeClose(JNIEnv* e,jclass c,jlong s){ concord_close((uint64_t)s); }
+          JNIEXPORT jboolean JNICALL Java_ql_browser_proxy_ConcordBridge_nativeAdoptFd(JNIEnv* e,jclass c,jint fd){
+            return concord_adopt_fd(fd)?JNI_TRUE:JNI_FALSE;
+          }
+          CEOF
+          $CC -shared -fPIC bridge.c -L. -lconcord -Wl,-rpath,'$ORIGIN' -o libqlconcordbridge.so
+          zip -j concord.zip libconcord.so libqlconcordbridge.so
+          ls -lh concord.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: concord
+          path: concord.zip
+      - name: 发布到 Release (concord 标签)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: concord
+          name: concord
+          files: concord.zip
